@@ -7,15 +7,16 @@ import (
 )
 
 var (
-	ErrInvalidCommand    = errors.New("comando inválido")
-	ErrNotFound          = errors.New("trabajo no encontrado")
-	ErrJobExists         = errors.New("el trabajo ya existe")
-	ErrInvalidTransition = errors.New("transición no permitida")
-	ErrNotReady          = errors.New("trabajo aún no disponible")
-	ErrStaleGeneration   = errors.New("generación obsoleta")
-	ErrLeaseExpired      = errors.New("lease vencido")
-	ErrLeaseNotExpired   = errors.New("lease aún vigente")
-	ErrRetriesExhausted  = errors.New("sin intentos restantes")
+	ErrInvalidCommand      = errors.New("comando inválido")
+	ErrNotFound            = errors.New("trabajo no encontrado")
+	ErrJobExists           = errors.New("el trabajo ya existe")
+	ErrInvalidTransition   = errors.New("transición no permitida")
+	ErrNotReady            = errors.New("trabajo aún no disponible")
+	ErrStaleGeneration     = errors.New("generación obsoleta")
+	ErrLeaseExpired        = errors.New("lease vencido")
+	ErrLeaseNotExpired     = errors.New("lease aún vigente")
+	ErrRetriesExhausted    = errors.New("sin intentos restantes")
+	ErrIdempotencyConflict = errors.New("Idempotency-Key reutilizada con una petición distinta")
 )
 
 // ApplyResult describe el efecto de un comando.
@@ -24,29 +25,33 @@ type ApplyResult struct {
 	Created bool // false si CreateJob reutilizó una Idempotency-Key existente (D-07)
 }
 
+// keyEntry asocia una clave de idempotencia con su trabajo y la huella de la petición original.
+type keyEntry struct {
+	JobID       string
+	Fingerprint string
+}
+
 // State es la réplica de la FSM. Solo debe modificarse mediante Apply.
 type State struct {
 	jobs map[string]*Job
-	keys map[string]string // IdempotencyKey -> JobID
+	keys map[string]keyEntry
 }
 
 // NewState devuelve un estado vacío.
 func NewState() *State {
 	return &State{
 		jobs: make(map[string]*Job),
-		keys: make(map[string]string),
+		keys: make(map[string]keyEntry),
 	}
 }
 
-// Get devuelve una copia del trabajo. Modificarla no altera el estado.
+// Get devuelve una copia profunda del trabajo. Modificarla no altera el estado.
 func (s *State) Get(id string) (Job, bool) {
 	j, ok := s.jobs[id]
 	if !ok {
 		return Job{}, false
 	}
-	cp := *j
-	cp.History = append([]Attempt(nil), j.History...)
-	return cp, true
+	return cloneJob(j), true
 }
 
 // Len devuelve el número de trabajos.
@@ -83,8 +88,14 @@ func (s *State) createJob(c CreateJob) (ApplyResult, error) {
 		return ApplyResult{}, fmt.Errorf("%w: CreateJob", ErrInvalidCommand)
 	}
 	if c.IdempotencyKey != "" {
-		if id, ok := s.keys[c.IdempotencyKey]; ok {
-			return ApplyResult{JobID: id, Created: false}, nil
+		if c.Fingerprint == "" {
+			return ApplyResult{}, fmt.Errorf("%w: CreateJob con clave sin huella", ErrInvalidCommand)
+		}
+		if e, ok := s.keys[c.IdempotencyKey]; ok {
+			if e.Fingerprint != c.Fingerprint {
+				return ApplyResult{}, fmt.Errorf("%w: clave %q", ErrIdempotencyConflict, c.IdempotencyKey)
+			}
+			return ApplyResult{JobID: e.JobID, Created: false}, nil
 		}
 	}
 	if _, ok := s.jobs[c.JobID]; ok {
@@ -102,7 +113,7 @@ func (s *State) createJob(c CreateJob) (ApplyResult, error) {
 		Request:        c.Request,
 	}
 	if c.IdempotencyKey != "" {
-		s.keys[c.IdempotencyKey] = c.JobID
+		s.keys[c.IdempotencyKey] = keyEntry{JobID: c.JobID, Fingerprint: c.Fingerprint}
 	}
 	return ApplyResult{JobID: c.JobID, Created: true}, nil
 }
@@ -162,7 +173,7 @@ func (s *State) renew(c RenewLease) error {
 }
 
 func (s *State) expire(c ExpireLease) error {
-	if c.JobID == "" || c.At.IsZero() {
+	if c.JobID == "" || c.At.IsZero() || c.AvailableAt.Before(c.At) {
 		return fmt.Errorf("%w: ExpireLease", ErrInvalidCommand)
 	}
 	j, err := s.lookup(c.JobID)
@@ -183,7 +194,7 @@ func (s *State) expire(c ExpireLease) error {
 	j.LastError = "lease expired"
 	if j.Attempts < j.MaxAttempts {
 		j.Status = StatusPending
-		j.AvailableAt = c.At
+		j.AvailableAt = c.AvailableAt
 	} else {
 		j.Status = StatusFailed
 	}
@@ -192,7 +203,7 @@ func (s *State) expire(c ExpireLease) error {
 }
 
 func (s *State) complete(c CompleteJob) error {
-	if c.JobID == "" || c.Result.SHA256 == "" || c.At.IsZero() {
+	if c.JobID == "" || c.Result.SHA256 == "" || c.At.IsZero() || !validHTTPStatus(c.StatusCode) {
 		return fmt.Errorf("%w: CompleteJob", ErrInvalidCommand)
 	}
 	j, err := s.owned(c.JobID, c.Generation)
@@ -213,7 +224,7 @@ func (s *State) complete(c CompleteJob) error {
 }
 
 func (s *State) retry(c RetryJob) error {
-	if c.JobID == "" || c.At.IsZero() || c.AvailableAt.Before(c.At) {
+	if c.JobID == "" || c.At.IsZero() || c.AvailableAt.Before(c.At) || !validStatus(c.StatusCode) {
 		return fmt.Errorf("%w: RetryJob", ErrInvalidCommand)
 	}
 	j, err := s.owned(c.JobID, c.Generation)
@@ -236,7 +247,7 @@ func (s *State) retry(c RetryJob) error {
 }
 
 func (s *State) fail(c FailJob) error {
-	if c.JobID == "" || c.At.IsZero() {
+	if c.JobID == "" || c.At.IsZero() || !validStatus(c.StatusCode) {
 		return fmt.Errorf("%w: FailJob", ErrInvalidCommand)
 	}
 	j, err := s.owned(c.JobID, c.Generation)
@@ -271,6 +282,81 @@ func (s *State) cancel(c CancelJob) error {
 	}
 	j.Status = StatusCancelled
 	touch(j, c.At)
+	return nil
+}
+
+// CheckInvariants verifica las propiedades que deben cumplirse tras cualquier
+// secuencia de comandos aceptados. Devuelve el primer incumplimiento encontrado.
+func (s *State) CheckInvariants() error {
+	for id, j := range s.jobs {
+		if err := checkJob(id, j); err != nil {
+			return err
+		}
+	}
+	for key, e := range s.keys {
+		j, ok := s.jobs[e.JobID]
+		if !ok {
+			return fmt.Errorf("clave %q apunta a trabajo inexistente %s", key, e.JobID)
+		}
+		if j.IdempotencyKey != key {
+			return fmt.Errorf("clave %q apunta a trabajo %s con clave %q", key, e.JobID, j.IdempotencyKey)
+		}
+	}
+	return nil
+}
+
+func checkJob(id string, j *Job) error {
+	fail := func(format string, args ...any) error {
+		return fmt.Errorf("trabajo %s: "+format, append([]any{id}, args...)...)
+	}
+	if j.ID != id {
+		return fail("ID interno %s no coincide", j.ID)
+	}
+	if j.MaxAttempts < 1 || j.Attempts < 0 || j.Attempts > j.MaxAttempts {
+		return fail("intentos %d fuera de rango (max %d)", j.Attempts, j.MaxAttempts)
+	}
+	if len(j.History) != j.Attempts {
+		return fail("historial de %d intentos; attempts=%d", len(j.History), j.Attempts)
+	}
+	if j.Generation != uint64(j.Attempts) {
+		return fail("generación %d != intentos %d", j.Generation, j.Attempts)
+	}
+	if j.Version < 1 {
+		return fail("versión %d inválida", j.Version)
+	}
+
+	processing := j.Status == StatusProcessing
+	if processing != (j.Lease != nil) {
+		return fail("estado %s con lease=%v", j.Status, j.Lease != nil)
+	}
+	if processing {
+		if j.Lease.Generation != j.Generation {
+			return fail("generación de lease %d != %d", j.Lease.Generation, j.Generation)
+		}
+		if len(j.History) == 0 {
+			return fail("processing sin intentos")
+		}
+	}
+	if j.Status.Terminal() && j.Lease != nil {
+		return fail("estado terminal %s con lease", j.Status)
+	}
+	if j.Status == StatusCompleted && j.Result == nil {
+		return fail("completed sin resultado")
+	}
+
+	for i, a := range j.History {
+		if a.Number != i+1 || a.Generation != uint64(i+1) {
+			return fail("intento %d numerado %d con generación %d", i+1, a.Number, a.Generation)
+		}
+		last := i == len(j.History)-1
+		if last && processing {
+			if a.Outcome != "" {
+				return fail("intento abierto con resultado %q", a.Outcome)
+			}
+		} else if a.Outcome == "" {
+			return fail("intento %d cerrado sin resultado", a.Number)
+		}
+	}
 	return nil
 }
 
@@ -318,4 +404,29 @@ func closeAttempt(j *Job, at time.Time, outcome Outcome, statusCode int, msg str
 func touch(j *Job, at time.Time) {
 	j.Version++
 	j.UpdatedAt = at
+}
+
+// validHTTPStatus indica si el código es un estado HTTP válido (100–599).
+func validHTTPStatus(code int) bool {
+	return code >= 100 && code <= 599
+}
+
+// validStatus acepta 0 (error de transporte sin respuesta) o un estado HTTP válido.
+func validStatus(code int) bool {
+	return code == 0 || validHTTPStatus(code)
+}
+
+// cloneJob copia un trabajo sin compartir memoria con el original.
+func cloneJob(j *Job) Job {
+	cp := *j
+	if j.Lease != nil {
+		l := *j.Lease
+		cp.Lease = &l
+	}
+	if j.Result != nil {
+		r := *j.Result
+		cp.Result = &r
+	}
+	cp.History = append([]Attempt(nil), j.History...)
+	return cp
 }

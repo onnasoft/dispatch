@@ -140,7 +140,7 @@ Cada decisión tiene estado **Aceptada** (decidida por el responsable del proyec
 | D-04 | Cada comando lleva el instante `at` asignado por el proponente. La FSM nunca lee el reloj local. | Propuesta | Todas las réplicas aplican exactamente el mismo resultado. |
 | D-05 | El ID del trabajo (UUIDv7) lo genera el nodo receptor antes de proponer `CreateJob`. | Propuesta | La FSM no genera valores aleatorios. |
 | D-06 | Payloads direccionados por SHA-256, replicados a una mayoría antes del commit. Nunca en el log de Raft. | Propuesta | Mantiene el log de consenso pequeño y el `202` con durabilidad real. |
-| D-07 | `Idempotency-Key` opcional. Retención de 24 h, medida con `at`. | Propuesta | Evita trabajos duplicados ante reintentos del cliente. |
+| D-07 | `Idempotency-Key` opcional, con huella (hash canónico) de la petición. Un replay con la misma clave y huella devuelve el mismo trabajo; con otra huella, `409`. Retención de 24 h, medida con `at`. | Propuesta | Evita trabajos duplicados ante reintentos del cliente sin aceptar en silencio una petición distinta. |
 | D-08 | Semántica `at-least-once`. `POST` y `PATCH` no se reintentan automáticamente salvo `"retry_unsafe": true`. | Propuesta | Un fallo de conexión no demuestra que el servidor remoto no ejecutó la operación. |
 | D-09 | Límites de concurrencia por nodo en la primera versión. Límites coordinados por el cluster, posteriores. | Propuesta | Evita coordinación extra en la primera versión. |
 | D-10 | Contrato de API v1 (ver sección 9). | Propuesta | Superficie mínima y orientada a ejecución asíncrona. |
@@ -161,7 +161,7 @@ Cada decisión tiene estado **Aceptada** (decidida por el responsable del proyec
 | Lease | Concesión vigente: `NodeID`, `WorkerID`, `ExpiresAt`, `Generation`. |
 | Generation | Última generación emitida. Sobrevive a la pérdida del lease. |
 | Version | Contador de cambios aplicados. |
-| IdempotencyKey | Opcional (D-07). |
+| IdempotencyKey | Opcional (D-07). Se guarda junto con la huella de la petición original. |
 | Request | Referencia al payload de la petición (`SHA256`, `Size`). |
 | Result | Referencia al payload de la respuesta, si existe. |
 | ResultStatusCode | Código HTTP recibido, si existe. |
@@ -199,7 +199,7 @@ La FSM mantiene dos mapas: trabajos por ID y claves de idempotencia hacia ID de 
 | (nuevo) | `CreateJob` | `pending` | ID nuevo; `MaxAttempts ≥ 1`; payload presente. Con clave repetida, no crea nada. |
 | `pending` | `ClaimJob` | `processing` | `at ≥ AvailableAt`; `Attempts < MaxAttempts`. Incrementa `Generation` y `Attempts`. |
 | `processing` | `RenewLease` | `processing` | Generación vigente; `at < ExpiresAt`. |
-| `processing` | `ExpireLease` | `pending` / `failed` | Generación vigente; `at ≥ ExpiresAt`. Pasa a `failed` si no quedan intentos. |
+| `processing` | `ExpireLease` | `pending` / `failed` | Generación vigente; `at ≥ ExpiresAt`; `AvailableAt ≥ at` (backoff con jitter, D-08). Pasa a `failed` si no quedan intentos. |
 | `processing` | `CompleteJob` | `completed` | Generación vigente; `at < ExpiresAt`. |
 | `processing` | `RetryJob` | `pending` | Generación vigente; `at < ExpiresAt`; `AvailableAt ≥ at`; quedan intentos. |
 | `processing` | `FailJob` | `failed` | Generación vigente; `at < ExpiresAt`. |
@@ -315,6 +315,7 @@ Location: /api/v1/requests/request_123
 | `202` | Trabajo persistido y confirmado. |
 | `400` | Validación fallida (esquema, URL, protocolo, tamaño). |
 | `503` | Sin quórum o sin líder. Reintentable. |
+| `409` | `Idempotency-Key` ya usada con otra petición (huella distinta). |
 
 El `202` solo se devuelve después del commit de Raft y de la replicación del payload.
 
@@ -482,18 +483,22 @@ Cada fase tiene criterios de aceptación. Una fase no se da por cerrada hasta cu
 
 **Criterio:** cada decisión tiene estado y motivo, y no hay contradicciones entre secciones.
 
-### Fase 1 — Modelo de trabajos y FSM ✅
+### Fase 1 — Modelo de trabajos y FSM ✅ (revisada)
 
 - [x] Tipos `Job`, `Lease`, `Attempt`, `PayloadRef`, `Status`, `Outcome`.
 - [x] Comandos `CreateJob`, `ClaimJob`, `RenewLease`, `ExpireLease`, `CompleteJob`, `RetryJob`, `FailJob`, `CancelJob`.
 - [x] Validación de transiciones según la sección 6.
 - [x] Fencing por generación.
-- [x] Clave de idempotencia con replay sin efectos.
-- [x] Tests: transiciones, carreras entre claim/expiración/finalización, estados terminales, rechazos sin cambio de estado, determinismo entre réplicas.
+- [x] Idempotencia con huella: replay idéntico no crea nada; huella distinta → `ErrIdempotencyConflict`.
+- [x] Backoff al expirar un lease: `ExpireLease` lleva `AvailableAt`.
+- [x] Validación de códigos HTTP: 100–599 en `CompleteJob`; 0 (error de transporte) admitido en `RetryJob` y `FailJob`.
+- [x] Lecturas con copia profunda: modificar una copia no altera la FSM.
+- [x] Invariantes verificables con `CheckInvariants()`, comprobadas tras cada comando.
+- [x] Tests: transiciones, carreras entre claim/expiración/finalización, estados terminales, rechazos sin cambio de estado, determinismo entre réplicas, detección de corrupción y secuencias aleatorias con semilla fija (20 semillas × 2000 comandos, comprobando invariantes y réplica idéntica).
 
-**Criterio cumplido:** `go test -race ./...` pasa y la FSM es determinista.
+**Criterio cumplido:** `go test -race ./...` pasa; cada comando rechazado deja el estado intacto; las invariantes se mantienen en todas las secuencias de prueba; dos réplicas que aplican el mismo log quedan idénticas.
 
-**Pendiente de esta fase:** la purga de claves de idempotencia tras 24 h se implementa en la Fase 4, porque requiere un comando propio.
+**Pendiente de esta fase:** la purga de claves de idempotencia tras 24 h se implementa en la Fase 4, porque requiere un comando propio. La FSM todavía no sabe serializarse: eso es la Fase 2.
 
 ### Fase 2 — Almacenamiento local, snapshots y recuperación
 
@@ -525,6 +530,8 @@ Cada fase tiene criterios de aceptación. Una fase no se da por cerrada hasta cu
 - [ ] `Idempotency-Key` y purga de claves a las 24 h mediante comando.
 - [ ] Bucle de reclamación: `ClaimJob`, `RenewLease` periódico y `ExpireLease` de leases vencidos.
 - [ ] Endpoints de consulta de estado, resultado y cancelación.
+- [ ] Huella canónica de la petición (método, URL, headers, cuerpo y opciones) para `CreateJob`.
+- [ ] Cálculo del backoff de `RetryJob` y `ExpireLease` en el proponente, con jitter.
 - [ ] Recolección de blobs huérfanos tras el periodo de gracia.
 
 **Criterio:** un trabajo nunca es reclamado por dos workers con la misma generación. Un `202` corresponde a un trabajo que sobrevive a la caída del nodo que lo recibió. Una escritura sin quórum no deja trabajos sin referencia tras la limpieza.

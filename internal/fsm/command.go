@@ -9,11 +9,16 @@ type Command interface {
 }
 
 // CreateJob crea un trabajo pendiente (D-05: el ID lo genera el proponente).
+//
+// Si IdempotencyKey no está vacía, Fingerprint es obligatorio: hash canónico de
+// la petición completa (método, URL, headers, cuerpo y opciones). Un replay con
+// la misma clave pero otra huella se rechaza con ErrIdempotencyConflict (D-07).
 type CreateJob struct {
 	JobID          string
 	At             time.Time
 	MaxAttempts    int
 	IdempotencyKey string // opcional (D-07)
+	Fingerprint    string // obligatorio si hay IdempotencyKey
 	Request        PayloadRef
 }
 
@@ -35,10 +40,14 @@ type RenewLease struct {
 }
 
 // ExpireLease libera un lease vencido. Solo se aplica si At >= ExpiresAt.
+// AvailableAt es el instante del próximo intento (backoff con jitter, D-08),
+// calculado por el proponente. Si no quedan intentos, el trabajo pasa a failed
+// y AvailableAt se ignora, pero sigue debiendo ser >= At.
 type ExpireLease struct {
-	JobID      string
-	Generation uint64
-	At         time.Time
+	JobID       string
+	Generation  uint64
+	At          time.Time
+	AvailableAt time.Time
 }
 
 // CompleteJob registra una respuesta remota recibida.
