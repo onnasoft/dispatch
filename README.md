@@ -1,148 +1,296 @@
 # Atlas Dispatch
 
-**Proxy reverso asíncrono con persistencia y despacho de peticiones HTTP.**
+**Ejecución asíncrona, persistente y distribuida de peticiones HTTP.**
 
-Atlas Dispatch es un componente de OnnaSoft Atlas diseñado para recibir solicitudes HTTP, aceptarlas inmediatamente, almacenarlas de forma persistente y ejecutarlas posteriormente mediante un conjunto de workers que reutilizan conexiones HTTP.
+Atlas Dispatch es un componente de OnnaSoft Atlas. Recibe solicitudes HTTP, las acepta solo después de haberlas persistido de forma replicada, responde `202 Accepted` y las ejecuta en segundo plano mediante workers que reutilizan conexiones HTTP. El estado de cada trabajo se mantiene en un cluster de tres nodos que usa consenso Raft, sin bases de datos ni brokers externos.
 
-Su objetivo es desacoplar la generación de solicitudes de su ejecución, permitiendo controlar la concurrencia, gestionar reintentos y mantener un registro del procesamiento incluso cuando el servicio se reinicia.
+> **Estado del proyecto:** en desarrollo. Completadas: Fase 0 (decisiones) y Fase 1 (modelo de trabajos y máquina de estados, con tests). El resto es diseño pendiente de implementación. Ninguna funcionalidad descrita como futura debe darse por implementada.
+
+---
+
+## Índice
+
+1. [Objetivo](#1-objetivo)
+2. [Alcance](#2-alcance)
+3. [Arquitectura](#3-arquitectura)
+4. [Decisiones de diseño](#4-decisiones-de-diseño)
+5. [Modelo de datos](#5-modelo-de-datos)
+6. [Máquina de estados](#6-máquina-de-estados)
+7. [Protocolo de payloads](#7-protocolo-de-payloads)
+8. [Semántica de ejecución y fallos](#8-semántica-de-ejecución-y-fallos)
+9. [API v1](#9-api-v1)
+10. [Ejecución HTTP](#10-ejecución-http)
+11. [Seguridad](#11-seguridad)
+12. [Configuración por defecto](#12-configuración-por-defecto)
+13. [Observabilidad](#13-observabilidad)
+14. [Estructura del repositorio](#14-estructura-del-repositorio)
+15. [Roadmap detallado](#15-roadmap-detallado)
+16. [Consideraciones y riesgos](#16-consideraciones-y-riesgos)
+17. [Resultados esperados](#17-resultados-esperados)
+18. [Comparación con una cola tradicional](#18-comparación-con-una-cola-tradicional)
+19. [Tecnologías](#19-tecnologías)
+20. [Principios de diseño](#20-principios-de-diseño)
+
+---
 
 ## 1. Objetivo
 
-Cuando Atlas necesita consultar una URL, no debería tener que esperar a que termine la petición HTTP para continuar con su propio procesamiento.
+Cuando Atlas necesita consultar una URL, no debe esperar a que termine la petición HTTP para continuar su procesamiento. Le entrega la solicitud a Dispatch, que:
 
-En su lugar, puede entregar la solicitud a Atlas Dispatch.
+1. Recibe la petición y valida que pueda ejecutarse.
+2. Persiste el payload y el trabajo de forma replicada en el cluster.
+3. Responde `202 Accepted` con un identificador y una URL de estado.
+4. Despacha la petición a un worker disponible.
+5. Almacena la respuesta remota.
+6. Gestiona reintentos, timeouts y recuperación tras fallos.
 
-Dispatch se encarga de:
+La ejecución es independiente del ciclo de vida del cliente que la originó.
 
-1. Recibir una solicitud HTTP.
-2. Validar que la petición pueda ejecutarse.
-3. Persistir la solicitud.
-4. Responder inmediatamente con `202 Accepted`.
-5. Incorporar la solicitud a la cola de ejecución.
-6. Despachar la petición mediante un worker disponible.
-7. Recibir y almacenar la respuesta.
-8. Gestionar errores y reintentos cuando corresponda.
+**Principio rector:** la prioridad es la corrección. Si Dispatch no puede garantizar la integridad de una operación, prefiere no ejecutarla y responder un error temporal.
 
-La ejecución de las solicitudes es independiente del ciclo de vida de la petición que las originó.
+## 2. Alcance
 
-## 2. Alcance del proyecto
+### Dentro del alcance
 
-Atlas Dispatch debe mantener una responsabilidad específica: la recepción, persistencia y ejecución asíncrona de solicitudes HTTP.
+- Recepción de solicitudes HTTP con respuesta `202` tras confirmar persistencia.
+- Ejecución asíncrona con pool de workers.
+- Persistencia replicada en un cluster de tres nodos (Raft).
+- Reclamación exclusiva de trabajos mediante leases y fencing tokens.
+- Reintentos con backoff exponencial y jitter, según clasificación de errores.
+- Reutilización de conexiones HTTP (Keep-Alive).
+- Límites de concurrencia por nodo y por host.
+- Almacenamiento de respuestas, con límites de tamaño.
+- Recuperación de trabajos tras caídas de nodos o workers.
+- Métricas Prometheus y logs estructurados.
 
-No pretende convertirse en una plataforma general de API Gateway.
+### Fuera del alcance
 
-### Funcionalidades principales
-
-- Recepción de solicitudes HTTP.
-- Ejecución asíncrona.
-- Persistencia de solicitudes pendientes.
-- Pool de workers.
-- Reutilización de conexiones HTTP mediante Keep-Alive.
-- Control de concurrencia global.
-- Control de concurrencia por dominio.
-- Reintentos configurables.
-- Backoff exponencial y jitter.
-- Gestión de tiempos de espera.
-- Almacenamiento de respuestas y resultados.
-- Recuperación de trabajos después de reinicios.
-- Métricas operativas.
-
-### Funcionalidades fuera del alcance
-
-- Autenticación y autorización de usuarios.
-- Gestión de identidades.
-- Gestión de API keys.
-- Gestión de usuarios y roles.
-- Rate limiting como plataforma de API Gateway.
-- Transformación compleja de peticiones.
-- Balanceo de carga entre servicios.
-- Service discovery.
+- Autenticación, autorización, gestión de usuarios, identidades y API keys. Corresponden a los componentes que consumen Dispatch o a la infraestructura externa.
+- API Gateway general: rate limiting como plataforma, transformación compleja, balanceo entre servicios, service discovery.
 - Gestión de certificados para clientes.
-- Interfaz administrativa compleja.
-- Motor de crawling.
-- Extracción de documentos.
-- Indexación de contenido.
-
-La autenticación, cuando sea necesaria, deberá resolverse en los componentes que consuman Dispatch o mediante infraestructura externa.
+- Interfaz administrativa compleja. Basta con métricas y endpoints de consulta.
+- Motores de crawling, extracción de documentos e indexación.
+- Workflows, scheduling avanzado, priorización sofisticada, procesamiento batch.
 
 ## 3. Arquitectura
 
 ```text
-                    Atlas Core
-                        |
-                        |
-                        v
-                Atlas Dispatch API
-                        |
-                        v
-                Request Persistence
-                        |
-                        v
-                 Persistent Queue
-                        |
-                        v
-                Dispatch Scheduler
-                        |
-                        v
-                 HTTP Worker Pool
-                        |
-             +----------+----------+
-             |          |          |
-             v          v          v
-          Worker 1   Worker 2   Worker N
-             |          |          |
-             +----------+----------+
-                        |
-                        v
-                   HTTP Client
-                 Connection Pool
-                   Keep-Alive
-                        |
-                        v
-                    Internet
-                        |
-                        v
-                  Remote Servers
+                     Atlas Core
+                          |
+                          v
+          +---------------+----------------+
+          |               |                |
+          v               v                v
+     +---------+     +---------+      +---------+
+     | Nodo A  |<--->| Nodo B  |<---->| Nodo C  |     Raft (consenso)
+     |---------|     |---------|      |---------|
+     | API     |     | API     |      | API     |
+     | FSM     |     | FSM     |      | FSM     |
+     | Blobs   |     | Blobs   |      | Blobs   |
+     | Workers |     | Workers |      | Workers |
+     +----+----+     +----+----+      +----+----+
+          |               |                |
+          +---------------+----------------+
+                          |
+                          v
+              HTTP client (Keep-Alive)
+                          |
+                          v
+                  Servidores remotos
 ```
+
+- Cualquier nodo acepta `POST`. Si no es líder, reenvía la operación al líder por RPC interna. El cliente nunca recibe una redirección.
+- Todos los nodos pueden ejecutar workers. El líder no ejecuta trabajos de forma especial.
+- Los blobs (payloads) se replican a una mayoría de nodos antes de confirmar el trabajo.
 
 ### Componentes
 
 | Componente | Responsabilidad |
 |---|---|
-| API | Recibir solicitudes y devolver identificadores de ejecución |
-| Consensus | Raft: elección de líder y replicación del log (`hashicorp/raft`) |
-| Persistence | Log de Raft y almacenamiento local de payloads |
-| Queue | Estado de los trabajos pendientes, replicado mediante la FSM |
-| Scheduler | Seleccionar trabajos y controlar su ejecución |
-| Worker Pool | Ejecutar las solicitudes HTTP |
-| HTTP Transport | Administrar conexiones reutilizables |
-| Retry Manager | Programar reintentos |
-| Metrics | Exponer información operativa |
+| API | Recibir solicitudes, validarlas, reenviar al líder y exponer estado y resultados. |
+| Consensus (Raft) | Elección de líder, replicación del log y confirmación por quórum. |
+| FSM | Estado de trabajos. Transiciones deterministas y validadas. |
+| Blob store | Almacenamiento local direccionado por SHA-256 de payloads y resultados. |
+| Scheduler | Selecciona trabajos disponibles y controla concurrencia. |
+| Worker pool | Ejecuta las peticiones HTTP fuera de la FSM. |
+| HTTP transport | Conexiones reutilizables con límites y validación SSRF en el momento de conectar. |
+| Retry policy | Clasifica errores y programa reintentos con backoff y jitter. |
+| Metrics | Exposición de métricas y logs. |
 
-## 4. API
+### Cluster de tres nodos
 
-La API debe ser sencilla y orientada a la ejecución asíncrona.
+| Nodos | Quórum | Fallos tolerados |
+|---:|---:|---:|
+| 1 | 1 | 0 |
+| 3 | 2 | 1 |
+| 5 | 3 | 2 |
+| 7 | 4 | 3 |
 
-### Enviar una solicitud
+Se empieza con tres nodos votantes, distribuidos en máquinas o zonas distintas. Tres procesos en una misma máquina sirven para probar fallos de proceso, no de máquina.
+
+## 4. Decisiones de diseño
+
+Cada decisión tiene estado **Aceptada** (decidida por el responsable del proyecto) o **Propuesta** (diseño pendiente de revisión antes de la fase que la necesite).
+
+| ID | Decisión | Estado | Motivo |
+|---|---|---|---|
+| D-01 | Cluster de tres nodos con `hashicorp/raft`. Sin PostgreSQL, Redis, NATS ni Kafka. | Aceptada | Un único sistema que gestiona su propio estado y recuperación. Sin dependencias operativas externas. |
+| D-02 | Cualquier nodo acepta `POST` y reenvía al líder por RPC interna. | Propuesta | El cliente no necesita conocer el líder. |
+| D-03 | Estados: `pending`, `processing`, `completed`, `failed`, `cancelled`. Los reintentos son `pending` con `available_at`. No hay estado `retrying`. | Propuesta | Menos estados, menos transiciones que validar. |
+| D-04 | Cada comando lleva el instante `at` asignado por el proponente. La FSM nunca lee el reloj local. | Propuesta | Todas las réplicas aplican exactamente el mismo resultado. |
+| D-05 | El ID del trabajo (UUIDv7) lo genera el nodo receptor antes de proponer `CreateJob`. | Propuesta | La FSM no genera valores aleatorios. |
+| D-06 | Payloads direccionados por SHA-256, replicados a una mayoría antes del commit. Nunca en el log de Raft. | Propuesta | Mantiene el log de consenso pequeño y el `202` con durabilidad real. |
+| D-07 | `Idempotency-Key` opcional. Retención de 24 h, medida con `at`. | Propuesta | Evita trabajos duplicados ante reintentos del cliente. |
+| D-08 | Semántica `at-least-once`. `POST` y `PATCH` no se reintentan automáticamente salvo `"retry_unsafe": true`. | Propuesta | Un fallo de conexión no demuestra que el servidor remoto no ejecutó la operación. |
+| D-09 | Límites de concurrencia por nodo en la primera versión. Límites coordinados por el cluster, posteriores. | Propuesta | Evita coordinación extra en la primera versión. |
+| D-10 | Contrato de API v1 (ver sección 9). | Propuesta | Superficie mínima y orientada a ejecución asíncrona. |
+| D-11 | Validación SSRF en el `Control` del `net.Dialer`, sobre la IP efectiva, y revalidación en cada redirección. | Propuesta | Una validación DNS previa no basta: el nombre puede resolver de otro modo al conectar. |
+
+## 5. Modelo de datos
+
+### Job
+
+| Campo | Descripción |
+|---|---|
+| ID | Identificador único (UUIDv7). |
+| Status | Estado actual (sección 6). |
+| Attempts | Número de intentos iniciados. |
+| MaxAttempts | Máximo de intentos. |
+| CreatedAt, UpdatedAt | Marcas de tiempo tomadas de los comandos. |
+| AvailableAt | Instante a partir del cual puede reclamarse. |
+| Lease | Concesión vigente: `NodeID`, `WorkerID`, `ExpiresAt`, `Generation`. |
+| Generation | Última generación emitida. Sobrevive a la pérdida del lease. |
+| Version | Contador de cambios aplicados. |
+| IdempotencyKey | Opcional (D-07). |
+| Request | Referencia al payload de la petición (`SHA256`, `Size`). |
+| Result | Referencia al payload de la respuesta, si existe. |
+| ResultStatusCode | Código HTTP recibido, si existe. |
+| LastError | Último error registrado. |
+| History | Lista de intentos (`Attempt`). |
+
+### Attempt
+
+Historial de cada ejecución: número, nodo, worker, generación, instantes de inicio y fin, duración, código HTTP, error y resultado (`completed`, `retry`, `failed`, `lease_expired`, `cancelled`). **No almacena cuerpos HTTP.**
+
+### Payload
+
+Cuerpo de petición o respuesta, direccionado por SHA-256. Los metadatos del trabajo solo contienen la referencia.
+
+### Estado replicado
+
+La FSM mantiene dos mapas: trabajos por ID y claves de idempotencia hacia ID de trabajo.
+
+## 6. Máquina de estados
+
+### Estados
+
+| Estado | Significado |
+|---|---|
+| `pending` | Esperando ejecución. Incluye reintentos programados (`AvailableAt` en el futuro). |
+| `processing` | Concesión activa asignada a un worker. |
+| `completed` | Respuesta remota recibida y registrada. Terminal. |
+| `failed` | Sin más intentos o error permanente. Terminal. |
+| `cancelled` | Cancelado por el cliente o el operador. Terminal. |
+
+### Transiciones válidas
+
+| Desde | Comando | Hacia | Condiciones |
+|---|---|---|---|
+| (nuevo) | `CreateJob` | `pending` | ID nuevo; `MaxAttempts ≥ 1`; payload presente. Con clave repetida, no crea nada. |
+| `pending` | `ClaimJob` | `processing` | `at ≥ AvailableAt`; `Attempts < MaxAttempts`. Incrementa `Generation` y `Attempts`. |
+| `processing` | `RenewLease` | `processing` | Generación vigente; `at < ExpiresAt`. |
+| `processing` | `ExpireLease` | `pending` / `failed` | Generación vigente; `at ≥ ExpiresAt`. Pasa a `failed` si no quedan intentos. |
+| `processing` | `CompleteJob` | `completed` | Generación vigente; `at < ExpiresAt`. |
+| `processing` | `RetryJob` | `pending` | Generación vigente; `at < ExpiresAt`; `AvailableAt ≥ at`; quedan intentos. |
+| `processing` | `FailJob` | `failed` | Generación vigente; `at < ExpiresAt`. |
+| `pending`, `processing` | `CancelJob` | `cancelled` | El lease, si existe, se cierra. |
+
+Cualquier otra combinación se rechaza sin modificar el estado.
+
+### Reglas de la FSM
+
+- Determinista: no lee el reloj, no genera aleatoriedad, no consulta servicios externos.
+- Los efectos externos (peticiones HTTP) ocurren fuera de la FSM. Sus resultados se registran mediante nuevos comandos.
+- Los comandos de un worker llevan la generación de su concesión. Una generación distinta a la vigente se rechaza (fencing token).
+- En el instante exacto de vencimiento el lease ya está vencido.
+- Los instantes deben serializarse sin lectura monotónica, en UTC, para que todas las réplicas vean el mismo valor.
+
+### Ciclo de vida típico
+
+```text
+CreateJob ──> pending ──ClaimJob──> processing ──CompleteJob──> completed
+                 ^                      │
+                 │      RetryJob        ├──FailJob──────────> failed
+                 └──────────────────────┤
+                 │   ExpireLease        │
+                 └──(si quedan intentos)┴──(si no)──────────> failed
+
+Cualquier estado no terminal ──CancelJob──> cancelled
+```
+
+## 7. Protocolo de payloads
+
+Los cuerpos no entran en el log de Raft.
+
+### Escritura (`POST /api/v1/requests`)
+
+1. Validar esquema, URL, protocolo y tamaño del cuerpo (límite configurable).
+2. Calcular SHA-256 y escribir el blob en el almacenamiento local, con `fsync`.
+3. Replicar el blob a los peers. Se considera durable al recibir confirmación de una mayoría (incluido el receptor). Cada peer verifica el checksum antes de confirmar.
+4. Proponer `CreateJob` a Raft con la referencia `{sha256, size}`.
+5. Tras el commit, responder `202 Accepted`.
+
+Si el paso 3 no alcanza mayoría, o el paso 4 no se confirma, se responde `503 Service Unavailable`.
+
+### Limpieza
+
+Un blob sin trabajo que lo referencie se elimina tras un periodo de gracia (por defecto 1 h). Esto cubre los blobs huérfanos de escrituras que fallaron después de replicar.
+
+### Resultados
+
+El mismo mecanismo se aplica a las respuestas. La FSM guarda solo la referencia, el código de estado y los metadatos.
+
+## 8. Semántica de ejecución y fallos
+
+### Garantía
+
+**At-least-once.** Dispatch nunca garantiza que una petición HTTP externa se ejecute exactamente una vez. El estado de Dispatch sí está protegido contra escrituras de workers obsoletos gracias a las generaciones.
+
+El ejemplo que lo ilustra: un worker envía un `POST`, el servidor remoto lo procesa, el worker cae antes de registrar el resultado, Dispatch recupera el trabajo y otro worker puede volver a enviarlo. Por eso los métodos no idempotentes no se reintentan sin una política explícita (D-08).
+
+### Comportamiento ante fallos
+
+| Fallo | Comportamiento |
+|---|---|
+| Caída del líder | Los followers eligen nuevo líder. Las operaciones pendientes se reintentan contra él. No se aceptan escrituras sin quórum. |
+| Caída de un follower | El cluster sigue operando si conserva quórum. Al volver, se sincroniza (log o snapshot). |
+| Pérdida de quorum | Se devuelve `503` a las escrituras. Ningún nodo aislado acepta trabajos por su cuenta. |
+| Caída de un worker | Su lease expira. `ExpireLease` libera el trabajo, que se reintenta si quedan intentos. |
+| Worker obsoleto que vuelve | Sus comandos se rechazan por generación. Su petición HTTP, si ya salió, no puede detenerse. |
+| Reinicio completo del cluster | Se recupera el log y los snapshots de disco. Los leases vencidos se expiran al reanudar. |
+| Partición de red | La mayoría sigue operando. La minoría no acepta escrituras. Al curarse, la minoría se sincroniza. |
+
+### Idempotencia
+
+Si el cliente envía `Idempotency-Key`, un reintento de creación devuelve el mismo trabajo sin duplicarlo. Ese reintento no garantiza que el destino remoto solo reciba la petición una vez; eso depende del destino.
+
+## 9. API v1
+
+### Crear trabajo
 
 `POST /api/v1/requests`
 
-Ejemplo:
-
-```http
-POST /api/v1/requests HTTP/1.1
-Content-Type: application/json
-```
+Headers opcionales: `Idempotency-Key: <texto>`.
 
 ```json
 {
   "url": "https://example.com/documentation",
   "method": "GET",
-  "headers": {
-    "Accept": "text/html"
-  },
+  "headers": { "Accept": "text/html" },
+  "body": null,
   "timeout": 30000,
-  "max_retries": 3
+  "max_retries": 3,
+  "retry_unsafe": false
 }
 ```
 
@@ -151,6 +299,7 @@ Respuesta:
 ```http
 HTTP/1.1 202 Accepted
 Content-Type: application/json
+Location: /api/v1/requests/request_123
 ```
 
 ```json
@@ -161,17 +310,17 @@ Content-Type: application/json
 }
 ```
 
-El `202 Accepted` solamente debe devolverse después de confirmar en el log de Raft (con quórum) y de replicar el payload a una mayoría de nodos (ver `DECISIONES.md`, D-06).
+| Código | Cuándo |
+|---|---|
+| `202` | Trabajo persistido y confirmado. |
+| `400` | Validación fallida (esquema, URL, protocolo, tamaño). |
+| `503` | Sin quórum o sin líder. Reintentable. |
 
-Si no existe quórum o líder, la respuesta es `503 Service Unavailable`.
-
-El cliente puede enviar el header opcional `Idempotency-Key` para que un reintento de creación no genere un trabajo duplicado (D-07).
+El `202` solo se devuelve después del commit de Raft y de la replicación del payload.
 
 ### Consultar estado
 
 `GET /api/v1/requests/{id}`
-
-Respuesta:
 
 ```json
 {
@@ -188,145 +337,101 @@ Respuesta:
 
 `GET /api/v1/requests/{id}/result`
 
-Devuelve la respuesta HTTP almacenada, incluyendo:
+Devuelve la respuesta remota almacenada: código de estado, headers, cuerpo, duración total y número de intentos. Responde `404` si el trabajo no existe y `409` si aún no tiene resultado.
 
-- Código de estado.
-- Headers de respuesta.
-- Body.
-- Duración de ejecución.
-- Número de intentos.
+### Cancelar
 
-### Consultar métricas
+`POST /api/v1/requests/{id}/cancel`
 
-`GET /metrics`
+Cancela un trabajo `pending` o `processing`. Si ya es terminal, responde `409`.
 
-Endpoint compatible con Prometheus.
+### Métricas
 
-No se necesita construir un dashboard propio para esta primera versión.
+`GET /metrics` (formato Prometheus).
 
-## 5. Persistencia
+Las rutas de administración del cluster (alta y baja de nodos) no forman parte de la primera versión.
 
-La persistencia es una parte fundamental del proyecto.
+## 10. Ejecución HTTP
 
-Una solicitud aceptada no debe perderse simplemente porque el proceso se reinicie.
+### Transporte compartido
 
-La persistencia se realiza en el propio cluster de tres nodos, mediante el log de Raft y almacenamiento local embebido. No se utiliza PostgreSQL ni otra base de datos externa (ver `DECISIONES.md`, D-01).
+Un único `http.Transport` por proceso, con:
 
-Los metadatos de cada trabajo se describen en `MODELODATOS.md`. Los cuerpos de petición y respuesta se almacenan como payloads separados, referenciados por su SHA-256.
+- Máximo de conexiones globales y por host.
+- Máximo de conexiones idle y tiempo máximo de permanencia.
+- `TLSHandshakeTimeout`, `ResponseHeaderTimeout` e `IdleConnTimeout`.
+- Keep-Alive habilitado.
 
-Los cuerpos de respuesta grandes deberán tener límites configurables y, eventualmente, podrán almacenarse fuera de PostgreSQL.
+La reutilización depende del destino, del protocolo, de la configuración TLS y del comportamiento del servidor remoto.
 
-### Estados
+### Concurrencia
 
-- `pending`: esperando ejecución (incluye los reintentos programados con `available_at`).
-- `processing`: siendo procesada.
-- `completed`: ejecución finalizada.
-- `failed`: ejecución agotó sus posibilidades de recuperación.
+- Límite global de solicitudes simultáneas por nodo.
+- Límite por hostname por nodo, para que un dominio no monopolice los workers.
+- Límite de trabajos pendientes y en ejecución.
 
-### Recuperación
+### Clasificación de errores (D-08)
 
-El sistema debe detectar trabajos abandonados.
+| Clase | Ejemplos | Acción |
+|---|---|---|
+| Recuperable | Timeout, error de conexión, HTTP 429, 502, 503, 504 | `RetryJob` si quedan intentos y el método lo permite. |
+| Permanente | 4xx distintos de 429, errores de validación | `FailJob`. Un 4xx remoto se guarda como respuesta válida. |
+| No reintentable por política | `POST`/`PATCH` sin `retry_unsafe` | `FailJob` tras un error de transporte ambiguo. |
+| Interna | Error de Dispatch | Reintento tras backoff, sin consumir el resultado. |
 
-Si un worker deja de funcionar mientras procesa una solicitud, el sistema debe poder recuperar el trabajo mediante un mecanismo de lease o expiración de bloqueo.
+Backoff exponencial con jitter. Tiempo total limitado por `timeout`. Límite de tamaño de respuesta.
 
-La ejecución debe asumir semántica de entrega al menos una vez (*at-least-once*).
+## 11. Seguridad
 
-No se debe garantizar ejecución exactamente una vez, porque una interrupción puede ocurrir después de enviar la petición al servidor remoto y antes de registrar el resultado.
+Dispatch no gestiona usuarios, pero debe proteger su propia superficie de ejecución, que es un proxy saliente.
 
-## 6. HTTP Connection Pool
+### Destinos
 
-Uno de los objetivos principales es evitar crear una conexión TCP nueva para cada solicitud.
+- Solo `http` y `https`.
+- Validación de la IP efectiva en el momento de conectar, mediante `Control` del `net.Dialer`.
+- Bloqueados por defecto: loopback, redes privadas, link-local, metadata cloud (`169.254.169.254` y equivalentes).
+- Cada redirección se valida con las mismas reglas. Límite de número de redirecciones.
+- No se permite convertirse en proxy abierto hacia la infraestructura interna.
 
-Go proporciona `http.Transport`, que permite reutilizar conexiones HTTP mediante Keep-Alive.
+### Límites
 
-El transporte debe configurarse para controlar:
+- Tamaño máximo de petición y de respuesta.
+- Tiempo máximo de ejecución por intento.
+- Límite de trabajos pendientes para evitar agotamiento de recursos.
 
-- Máximo de conexiones globales.
-- Máximo de conexiones por host.
-- Máximo de conexiones idle.
-- Tiempo máximo de permanencia de conexiones idle.
-- TLS handshake timeout.
-- Response header timeout.
-- Idle connection timeout.
+### Datos sensibles
 
-Las conexiones deben reutilizarse siempre que sea posible.
+- Headers de autorización y cookies no se escriben en logs ni métricas.
+- Redacción de secretos en logs y en la respuesta de consulta de metadatos.
+- Las métricas no usan cuerpos HTTP ni URLs completas como etiquetas.
 
-La reutilización dependerá del destino, protocolo, configuración TLS y comportamiento del servidor remoto.
+### Cluster
 
-## 7. Concurrencia y despacho
+- TLS entre nodos y autenticación mutua. Fase 6.
+- Autorización de operaciones internas. Fase 6.
+- Identificadores estables de nodos.
+- Procedimiento seguro de recuperación: no se puede promover un nodo aislado a líder sin un procedimiento de reconfiguración.
+- Cifrado de payloads en reposo. Pendiente de decisión.
 
-El sistema debe permitir múltiples workers ejecutando solicitudes simultáneamente.
+## 12. Configuración por defecto
 
-Sin embargo, no todos los destinos deben recibir el mismo nivel de concurrencia.
+Valores iniciales propuestos. Todos son configurables.
 
-Se deben implementar límites independientes:
+| Parámetro | Valor | Origen |
+|---|---|---|
+| Tamaño máximo del cuerpo de petición | 1 MiB | D-06 |
+| Periodo de gracia de blobs huérfanos | 1 h | D-06 |
+| Retención de claves de idempotencia | 24 h | D-07 |
+| Duración del lease | 30 s | Propuesta |
+| `timeout` por intento | 30 s | Ejemplo de API |
+| `max_retries` por defecto | 3 | Ejemplo de API |
+| Backoff base / máximo | 1 s / 5 min | Propuesta |
+| Tamaño máximo de respuesta | 10 MiB | Propuesta |
+| Redirecciones máximas | 5 | Propuesta |
 
-- Concurrencia global.
-- Concurrencia por hostname.
-- Límite configurable de solicitudes simultáneas.
-- Control de trabajos pendientes.
-- Control de solicitudes en ejecución.
+## 13. Observabilidad
 
-El scheduler debe evitar que un dominio monopolice todos los workers disponibles.
-
-La selección de trabajos debe ser segura ante múltiples workers y múltiples instancias de Dispatch.
-
-Los workers reclaman trabajos mediante `ClaimJob` a través de Raft, de modo que solo uno puede obtener una concesión válida para cada trabajo (ver `GUIA.md`).
-
-## 8. Reintentos
-
-Los reintentos deben ser gestionados por Dispatch y no por los clientes que originan las solicitudes.
-
-Se debe implementar:
-
-- Número máximo de intentos.
-- Backoff exponencial.
-- Jitter.
-- Tiempo máximo de ejecución.
-- Programación del próximo intento.
-- Clasificación de errores recuperables y permanentes.
-
-Ejemplos de situaciones recuperables:
-
-- Timeout.
-- Errores de conexión.
-- HTTP 429.
-- HTTP 502.
-- HTTP 503.
-- HTTP 504.
-
-Los errores permanentes, como determinados errores 4xx, no deberían reintentarse automáticamente.
-
-El comportamiento debe ser configurable.
-
-Las solicitudes no idempotentes requieren especial cuidado: un fallo de conexión no demuestra que el servidor remoto no haya ejecutado la operación.
-
-## 9. Seguridad
-
-Aunque Dispatch no administrará usuarios ni autenticación, debe proteger su propia superficie de ejecución.
-
-En particular:
-
-- Validación de esquemas y URLs.
-- Restricción de protocolos permitidos.
-- Protección contra SSRF.
-- Bloqueo de localhost y redes privadas por defecto.
-- Protección frente a acceso a endpoints de metadata cloud.
-- Validación de direcciones IP después de resolver DNS.
-- Validación de cada destino después de redirects.
-- Límites de tamaño para solicitudes y respuestas.
-- Límites de tiempo de ejecución.
-- Protección frente a agotamiento de recursos.
-
-Las restricciones de destino deben aplicarse también al momento de establecer la conexión, evitando que una validación DNS inicial sea suficiente para permitir una conexión posterior a una dirección diferente.
-
-Dispatch no debe convertirse accidentalmente en un proxy abierto que permita acceder a cualquier servicio de la infraestructura.
-
-## 10. Métricas
-
-La observabilidad debe ser sencilla y compatible con Prometheus.
-
-Métricas iniciales sugeridas:
+### Métricas
 
 - `dispatch_requests_received_total`
 - `dispatch_requests_completed_total`
@@ -338,60 +443,275 @@ Métricas iniciales sugeridas:
 - `dispatch_http_response_size_bytes`
 - `dispatch_active_workers`
 - `dispatch_active_connections`
+- `dispatch_queue_latency_seconds` (tiempo entre `AvailableAt` y `ClaimJob`)
+- `dispatch_raft_is_leader`, `dispatch_raft_commit_latency_seconds`
+- `dispatch_blob_storage_bytes`
 
-No se necesita una interfaz de administración propia.
+Las métricas no usan IDs de trabajo, URLs ni cuerpos como etiquetas.
 
-Los logs deben permitir identificar una solicitud por su ID y reconstruir sus diferentes intentos.
+### Logs
 
-## 11. Tecnología
+Estructurados. Cada línea incluye el ID del trabajo, el número de intento, la generación y el nodo. Permiten reconstruir los intentos de un trabajo.
 
-| Tecnología | Responsabilidad |
+## 14. Estructura del repositorio
+
+```text
+.
+├── README.md
+├── go.mod
+├── main.go                 # punto de entrada (pendiente)
+└── internal/
+    └── fsm/
+        ├── types.go        # Job, Lease, Attempt, PayloadRef, Status
+        ├── command.go      # comandos de la FSM
+        ├── fsm.go          # State y Apply
+        └── fsm_test.go     # tests de transiciones, carreras y determinismo
+```
+
+Los paquetes de Raft, almacenamiento, API, workers y métricas se añadirán en las fases siguientes.
+
+## 15. Roadmap detallado
+
+Cada fase tiene criterios de aceptación. Una fase no se da por cerrada hasta cumplirlos.
+
+### Fase 0 — Decisiones y documentación ✅
+
+- [x] Fijar arquitectura: cluster Raft de tres nodos, sin dependencias externas.
+- [x] Registrar decisiones D-01 a D-11.
+- [x] Unificar la documentación en este README.
+
+**Criterio:** cada decisión tiene estado y motivo, y no hay contradicciones entre secciones.
+
+### Fase 1 — Modelo de trabajos y FSM ✅
+
+- [x] Tipos `Job`, `Lease`, `Attempt`, `PayloadRef`, `Status`, `Outcome`.
+- [x] Comandos `CreateJob`, `ClaimJob`, `RenewLease`, `ExpireLease`, `CompleteJob`, `RetryJob`, `FailJob`, `CancelJob`.
+- [x] Validación de transiciones según la sección 6.
+- [x] Fencing por generación.
+- [x] Clave de idempotencia con replay sin efectos.
+- [x] Tests: transiciones, carreras entre claim/expiración/finalización, estados terminales, rechazos sin cambio de estado, determinismo entre réplicas.
+
+**Criterio cumplido:** `go test -race ./...` pasa y la FSM es determinista.
+
+**Pendiente de esta fase:** la purga de claves de idempotencia tras 24 h se implementa en la Fase 4, porque requiere un comando propio.
+
+### Fase 2 — Almacenamiento local, snapshots y recuperación
+
+- [ ] Evaluar backends embebidos (BoltDB/bbolt y alternativas como Pebble) con una prueba comparativa: escritura con `fsync`, lectura, tamaño en disco y recuperación tras corte.
+- [ ] Implementar `raft.LogStore` y `raft.StableStore` sobre el backend elegido.
+- [ ] Serializar y deserializar el estado de la FSM para snapshots.
+- [ ] Implementar `Snapshot` y `Restore` de la FSM.
+- [ ] Persistir términos y votos.
+- [ ] Detectar corrupción: checksum por registro y por snapshot.
+- [ ] Compactación del log tras snapshot.
+
+**Criterio:** un snapshot restaurado produce un estado idéntico al original (comparación profunda). Un corte de energía simulado no pierde comandos confirmados. Un archivo corrupto se detecta y no se carga en silencio.
+
+### Fase 3 — Prototipo Raft de tres nodos
+
+- [ ] Integrar `hashicorp/raft` con transporte entre procesos.
+- [ ] Reenvío de operaciones al líder desde followers (D-02).
+- [ ] Respuesta `503` cuando no hay quórum o líder.
+- [ ] Arranque, unión de nodos y bootstrap del cluster.
+- [ ] Pruebas de fallo: caída del líder, caída de followers, pérdida de quórum, reinicio de nodos, partición de red, sincronización de un nodo atrasado mediante snapshot.
+
+**Criterio:** con un nodo caído el cluster sigue aceptando escrituras. Con dos caídos responde `503` y no confirma ninguna escritura. Tras recuperarse, los tres nodos tienen el mismo estado. Las pruebas de partición se ejecutan en un transporte que permita cortar enlaces de forma controlada.
+
+### Fase 4 — Integración de trabajos
+
+- [ ] Endpoint `POST /api/v1/requests` con validación.
+- [ ] Protocolo de payloads (sección 7): escritura local, replicación a mayoría, verificación de checksum.
+- [ ] `CreateJob` con ID generado por el receptor.
+- [ ] `Idempotency-Key` y purga de claves a las 24 h mediante comando.
+- [ ] Bucle de reclamación: `ClaimJob`, `RenewLease` periódico y `ExpireLease` de leases vencidos.
+- [ ] Endpoints de consulta de estado, resultado y cancelación.
+- [ ] Recolección de blobs huérfanos tras el periodo de gracia.
+
+**Criterio:** un trabajo nunca es reclamado por dos workers con la misma generación. Un `202` corresponde a un trabajo que sobrevive a la caída del nodo que lo recibió. Una escritura sin quórum no deja trabajos sin referencia tras la limpieza.
+
+### Fase 5 — Ejecución HTTP
+
+- [ ] Worker pool con límites globales y por host por nodo.
+- [ ] `http.Transport` compartido con la configuración de la sección 10.
+- [ ] Validación SSRF en `Control` del dialer y en cada redirección (D-11).
+- [ ] Límites de tamaño de petición y respuesta, y de tiempo por intento.
+- [ ] Clasificación de errores y reintentos con backoff exponencial y jitter (D-08).
+- [ ] Guardado de resultados como payloads.
+- [ ] `RetryJob` y `FailJob` según la clasificación.
+
+**Criterio:** ninguna petición llega a loopback, redes privadas ni metadata cloud, incluidas las que llegan por redirección o por cambio de DNS entre validación y conexión. Un `POST` con timeout no se reintenta salvo `retry_unsafe`. Un servidor que responde sin parar no agota la memoria.
+
+### Fase 6 — Operación del cluster
+
+- [ ] Métricas Prometheus de la sección 13.
+- [ ] Logs estructurados con ID, intento, generación y nodo.
+- [ ] Apagado ordenado: dejar de reclamar trabajos, completar o liberar los en curso.
+- [ ] Alta y baja de nodos mediante reconfiguración de Raft.
+- [ ] TLS entre nodos y autenticación mutua.
+- [ ] Procedimientos de backup y restauración del estado.
+- [ ] Pruebas de caos: caídas aleatorias, latencia inyectada, particiones prolongadas.
+- [ ] Pruebas de carga y medición frente a los objetivos de la sección 17.
+- [ ] Documentación OpenAPI de la API.
+
+**Criterio:** las pruebas de caos no producen trabajos perdidos confirmados ni generaciones solapadas. Las métricas permiten detectar pérdida de quórum y crecimiento de la cola.
+
+## 16. Consideraciones y riesgos
+
+### Disponibilidad frente a consistencia
+
+Dispatch elige consistencia (CP). Con una partición que deja sin quórum a la mayoría, las escrituras fallan con `503`. Es una decisión deliberada: un trabajo aceptado debe poder recuperarse.
+
+### Latencia de escritura
+
+Cada `202` requiere un commit de Raft (mayoría) y la replicación del payload. La latencia de escritura será mayor que en un servicio de una sola máquina. Hay que medirla desde la Fase 3 y no optimizarla antes.
+
+### Duplicados en la ejecución
+
+At-least-once es inevitable con HTTP. Mitigaciones: `Idempotency-Key` (en Dispatch), reintentos solo para métodos idempotentes por defecto, y la posibilidad de que el destino acepte una clave idempotente propia.
+
+### Reloj
+
+Los leases dependen de los instantes que propone cada nodo. Si el reloj del proponente va adelantado, un lease puede expirar antes de tiempo. La fencing token evita corrupción del estado, pero puede producir una ejecución HTTP duplicada. Mitigación: NTP obligatorio y monitorización de la deriva.
+
+### Crecimiento del log y de los blobs
+
+El log crece con cada comando. Los snapshots lo compactan. Los blobs crecen con los payloads y resultados; necesitan política de retención y limpieza. Sin ellas, el disco se llena.
+
+### Tolerancia limitada
+
+Con tres nodos, Dispatch tolera un fallo. Dos caídas simultáneas detienen las escrituras. Para más tolerancia habrá que pasar a cinco nodos, con mayor coste de replicación.
+
+### Consistencia de payloads
+
+La replicación de blobs no es transaccional con Raft. Un fallo entre la replicación y el commit deja blobs huérfanos, que la limpieza elimina. Un fallo tras el commit no puede dejar un trabajo sin payload, porque el blob ya está en una mayoría.
+
+### Complejidad operativa
+
+Raft exige entender elección de líder, reconfiguración y recuperación. Los errores de operación pueden causar pérdida de quórum o divergencias si se fuerza una promoción. Los procedimientos de recuperación deben documentarse y probarse.
+
+### Reutilización de código de terceros
+
+No se implementa un protocolo de consenso propio. Se usa `hashicorp/raft`. Es una primera opción, no una dependencia irreversible: `etcd/raft` es la alternativa de menor nivel y mayor control, y conviene conservarla como plan B.
+
+### Seguridad del proxy
+
+Un proxy saliente es una superficie de ataque (SSRF, exfiltración de credenciales, abuso como proxy abierto). Las validaciones de la sección 11 son obligatorias, no opcionales.
+
+### Privacidad de los resultados
+
+Las respuestas pueden contener datos personales. Hay que definir retención, acceso y cifrado en reposo antes de usarlo con datos reales.
+
+## 17. Resultados esperados
+
+### Funcionales
+
+- Ningún trabajo confirmado (`202`) se pierde ante la caída de un nodo, con un cluster de tres nodos en funcionamiento.
+- Ningún trabajo se ejecuta con dos generaciones de lease simultáneas en las pruebas de caos.
+- Un cliente que reintenta con la misma `Idempotency-Key` no genera trabajos duplicados.
+- Un cluster sin quórum no confirma escrituras.
+- Un nodo que vuelve tras una caída recupera el estado completo, por log o snapshot.
+
+### De seguridad
+
+- Ninguna petición saliente llega a redes privadas, loopback o metadata cloud.
+- No se escriben credenciales en logs ni métricas.
+
+### De rendimiento (objetivos a validar)
+
+Estos valores son hipótesis de partida, no garantías. Se medirán en la Fase 6 en condiciones documentadas.
+
+| Métrica | Objetivo inicial |
 |---|---|
-| Go | Implementación principal |
-| Gin | API HTTP |
-| Raft (`hashicorp/raft`) | Consenso, log replicado y cola de trabajos |
-| Almacenamiento embebido (por evaluar, p. ej. BoltDB) | Persistencia local de log y snapshots |
-| net/http | Cliente HTTP |
-| http.Transport | Pool de conexiones |
-| Prometheus | Métricas |
+| Latencia de `POST` con quórum, en red local | p99 < 50 ms |
+| Latencia de consulta de estado | p99 < 10 ms |
+| Tiempo desde `pending` hasta `processing` con workers libres | p99 < 1 s |
+| Conexiones TCP nuevas por petición a un mismo host con tráfico sostenido | Cercano a cero |
 
-No introducir PostgreSQL, Kafka, RabbitMQ, Redis o NATS: el cluster no tiene dependencias externas.
+### Lo que no se espera
 
-No introducir Spark en este componente.
+- Exactly-once de la petición HTTP externa.
+- Alto throughput de escritura: el cluster serializa las escrituras en el líder.
+- Escalado horizontal de escrituras: añadir nodos aumenta tolerancia a fallos, no capacidad de escritura.
 
-Dispatch debe permanecer independiente de los motores de crawling, extracción e indexación.
+## 18. Comparación con una cola tradicional
 
-## 12. Roadmap
+Se compara Dispatch con las opciones habituales para el mismo problema: desacoplar la recepción de peticiones de su ejecución.
 
-El roadmap detallado está en `GUIA.md` (sección 13). Las decisiones de la Fase 0 están en `DECISIONES.md`.
+### Tabla comparativa
 
-- [x] Fase 0: decisiones y alineación de documentos.
-- [x] Fase 1: modelo de trabajos, FSM y tabla de transiciones (`internal/fsm`).
-- [ ] Fase 2: almacenamiento local, snapshots y recuperación.
-- [ ] Fase 3: prototipo Raft de tres nodos con pruebas de fallos.
-- [ ] Fase 4: integración de trabajos (creación, claim, leases, reintentos).
-- [ ] Fase 5: ejecución HTTP, SSRF, límites de concurrencia por nodo y reintentos.
-- [ ] Fase 6: operación del cluster, métricas, seguridad entre nodos y pruebas de carga.
+| Criterio | Atlas Dispatch | RabbitMQ (colas quorum) | Amazon SQS | Kafka | Redis (Sidekiq/BullMQ) | PostgreSQL (`SKIP LOCKED`) |
+|---|---|---|---|---|---|---|
+| Dependencias externas | Ninguna | Broker | Servicio gestionado | Cluster de brokers + ZooKeeper o KRaft | Redis | Base de datos |
+| Consenso | Raft propio del cluster | Raft en colas quorum | Gestionado | Replicación con líder | Depende de la configuración | Depende de la base de datos |
+| Durabilidad antes del `202` | Mayoría de nodos | Confirmación de publicación | Confirmación del servicio | Confirmación según `acks` | Depende de persistencia | Commit de la transacción |
+| Semántica de entrega | At-least-once | At-least-once | At-least-once (estándar); deduplicación en FIFO | At-least-once | At-least-once | At-least-once |
+| Modelo de reintentos | Dispatch, según clasificación HTTP | Consumidor, con DLQ | Consumidor, con DLQ y visibilidad | Consumidor | Librería | Aplicación |
+| Retención del resultado HTTP | Sí, integrada | No, debe añadirse | No, debe añadirse | No, debe añadirse | Parcial | Sí, en tabla |
+| Lógica HTTP (SSRF, pool, timeouts) | Integrada | Fuera de alcance | Fuera de alcance | Fuera de alcance | Fuera de alcance | Fuera de alcance |
+| Throughput de escritura | Limitado por el líder | Alto | Muy alto | Muy alto | Alto | Moderado |
+| Orden de procesamiento | Por disponibilidad | Por cola | Best effort (estándar) o FIFO | Por partición | Por cola | Por consulta |
+| Escala horizontal de escrituras | No | Parcial | Sí | Sí (particiones) | Parcial | Limitada |
+| Madurez y ecosistema | Nuevo | Muy alto | Muy alto | Muy alto | Alto | Muy alto |
+| Coste operativo | Un solo artefacto, pero Raft exige cuidado | Medio | Bajo (gestionado) | Alto | Medio | Bajo si ya existe la base de datos |
 
-## 13. Principios de diseño
+### Cómo se compara en la práctica
 
-- Mantener una responsabilidad clara y acotada.
-- Priorizar persistencia y confiabilidad.
-- Evitar infraestructura distribuida innecesaria.
-- Reutilizar conexiones HTTP.
-- Mantener el procesamiento desacoplado de la recepción.
-- Diseñar para concurrencia desde el principio.
-- No garantizar semánticas que el protocolo HTTP no permite garantizar.
-- Mantener el componente independiente de Atlas Core.
+**Lo que Dispatch aporta frente a una cola tradicional:**
 
-## Estado del proyecto
+- **Una sola pieza.** No hay broker, base de datos ni almacén de resultados aparte. El estado, la cola, los resultados y la recuperación viven en el mismo cluster.
+- **Semántica específica de HTTP.** Pool de conexiones, timeouts, clasificación de errores, validación SSRF y estado consultable por URL están integrados. Con una cola genérica hay que escribirlos en cada consumidor.
+- **Durabilidad antes del `202`.** La confirmación al cliente significa que el trabajo ya está replicado en una mayoría, no solo encolado en un nodo.
+- **Control de la recuperación.** Los leases, las generaciones y la expiración se definen en el mismo sistema que guarda el estado, sin depender del comportamiento de un consumidor externo.
 
-Atlas Dispatch es un componente en etapa de diseño.
+**Lo que una cola tradicional hace mejor:**
 
-Las funcionalidades descritas representan el alcance previsto y no deben interpretarse como funcionalidades ya implementadas.
+- **Throughput.** Un broker o un servicio gestionado escribe órdenes de magnitud más mensajes por segundo. Dispatch serializa las escrituras en el líder.
+- **Escalado de escrituras.** Kafka y SQS particionan la carga. Dispatch no.
+- **Madurez.** Décadas de operación, herramientas, documentación y conocimiento del equipo.
+- **Patrones de mensajería.** Fan-out, routing, prioridades, consumer groups y dead-letter queues tienen implementaciones probadas. Dispatch no los implementa en su alcance actual.
 
-El objetivo inicial es construir un proxy reverso asíncrono, persistente y eficiente, que pueda recibir solicitudes HTTP y ejecutarlas de forma controlada en segundo plano.
+**Cuándo elegir una cola tradicional en lugar de Dispatch:**
+
+- Se necesitan miles de escrituras por segundo sostenidas.
+- Los consumidores no son peticiones HTTP sino lógica de negocio arbitraria.
+- Se necesita fan-out, routing o priorización compleja.
+- El equipo ya opera un broker o una base de datos y no quiere añadir un cluster de consenso.
+
+**Cuándo Dispatch tiene sentido:**
+
+- El trabajo principal es ejecutar peticiones HTTP salientes de forma fiable y controlada.
+- No se quiere depender de infraestructura externa para la cola.
+- Es importante que un `202` signifique durabilidad replicada, no solo encolado.
+- El volumen es moderado y la prioridad es la corrección sobre el throughput.
+
+**Nota sobre el enfoque PostgreSQL:** `SKIP LOCKED` sobre una tabla es una alternativa sólida y mucho más simple para un volumen moderado. Su debilidad frente a Dispatch es que la base de datos se convierte en dependencia y punto único de fallo, salvo que se replique aparte. Dispatch elige eliminar esa dependencia a costa de implementar consenso.
+
+## 19. Tecnologías
+
+| Área | Tecnología |
+|---|---|
+| Lenguaje | Go |
+| API HTTP | Gin |
+| Consenso | `hashicorp/raft` (alternativa de referencia: `etcd/raft`) |
+| Almacenamiento local | Embebido, por decidir en Fase 2 (BoltDB/bbolt u otro) |
+| Cliente HTTP | `net/http` con `http.Transport` compartido |
+| Métricas | Prometheus |
+
+No se usan PostgreSQL, Redis, NATS, Kafka ni RabbitMQ, ni como dependencia ni como opción por defecto.
+
+## 20. Principios de diseño
+
+- Mantener una responsabilidad clara y acotada: recibir, persistir y ejecutar peticiones HTTP.
+- Priorizar la corrección y la recuperación sobre la disponibilidad.
+- Si no se puede garantizar la integridad de una operación, no ejecutarla.
+- No garantizar semánticas que HTTP no permite garantizar.
+- Evitar infraestructura distribuida innecesaria: un solo artefacto, sin servicios externos.
+- No implementar consenso propio.
+- Separar la coordinación distribuida de la ejecución HTTP.
+- Diseñar para concurrencia desde el principio; implementar por fases.
+- Probar fallos y recuperación antes que optimizar rendimiento.
+- Justificar cada decisión por sus consecuencias técnicas, no por preferencias.
 
 ---
 
-**OnnaSoft — Dispatch**
+**OnnaSoft — Atlas Dispatch**

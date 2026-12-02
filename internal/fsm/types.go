@@ -1,6 +1,6 @@
 // Package fsm implementa la máquina de estados determinista de los trabajos.
 //
-// Reglas (ver GUIA.md §6 y DECISIONES.md D-03, D-04, D-08):
+// Reglas (ver README.md, secciones 4 y 6; decisiones D-03, D-04 y D-08):
 //   - Ninguna función lee el reloj del sistema ni genera valores aleatorios:
 //     todo instante llega dentro del comando.
 //   - Los comandos de un worker llevan la generación de su concesión. Si no
@@ -54,7 +54,7 @@ type Lease struct {
 	Generation uint64
 }
 
-// Attempt es el historial de una ejecución (MODELODATOS.md §3, JobAttempt).
+// Attempt es el historial de una ejecución (README.md, sección 5).
 // No guarda cuerpos HTTP.
 type Attempt struct {
 	Number     int
