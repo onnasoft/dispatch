@@ -366,7 +366,7 @@ Dispatch debe permanecer independiente de los motores de crawling, extracción e
 El roadmap detallado está en `GUIA.md` (sección 13). Las decisiones de la Fase 0 están en `DECISIONES.md`.
 
 - [x] Fase 0: decisiones y alineación de documentos.
-- [ ] Fase 1: modelo de trabajos, FSM y tabla de transiciones.
+- [x] Fase 1: modelo de trabajos, FSM y tabla de transiciones (`internal/fsm`).
 - [ ] Fase 2: almacenamiento local, snapshots y recuperación.
 - [ ] Fase 3: prototipo Raft de tres nodos con pruebas de fallos.
 - [ ] Fase 4: integración de trabajos (creación, claim, leases, reintentos).
