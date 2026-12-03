@@ -261,3 +261,48 @@ func NewID(now time.Time) string {
 	h := hex.EncodeToString(b[:])
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
+
+// Header es una cabecera ya validada, con el nombre en minúsculas.
+type Header struct {
+	Name  string
+	Value string
+}
+
+// Spec es una petición decodificada desde su blob canónico. Es lo que el
+// ejecutor envía.
+type Spec struct {
+	Method      string
+	URL         string
+	Headers     []Header
+	Body        []byte
+	MaxAttempts int
+	RetryUnsafe bool
+}
+
+// Decode reconstruye la petición a partir de su blob canónico. Valida de nuevo
+// el método y la URL, porque el blob puede venir de otro nodo.
+func Decode(blob []byte) (*Spec, error) {
+	dec := json.NewDecoder(bytes.NewReader(blob))
+	dec.DisallowUnknownFields()
+	var env envelope
+	if err := dec.Decode(&env); err != nil {
+		return nil, fmt.Errorf("blob de petición ilegible: %w", err)
+	}
+	if !allowedMethods[env.Method] {
+		return nil, fmt.Errorf("método %q no permitido en el blob", env.Method)
+	}
+	if _, err := url.Parse(env.URL); err != nil {
+		return nil, fmt.Errorf("URL no interpretable en el blob: %w", err)
+	}
+	s := &Spec{
+		Method:      env.Method,
+		URL:         env.URL,
+		Body:        env.Body,
+		MaxAttempts: env.MaxAttempts,
+		RetryUnsafe: env.RetryUnsafe,
+	}
+	for _, h := range env.Headers {
+		s.Headers = append(s.Headers, Header{Name: h.Name, Value: h.Value})
+	}
+	return s, nil
+}

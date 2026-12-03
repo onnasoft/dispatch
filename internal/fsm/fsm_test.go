@@ -1,6 +1,8 @@
 package fsm
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -745,4 +747,45 @@ func TestPurgeKeysRejectsZeroTime(t *testing.T) {
 	s := NewState()
 	_, err := s.Apply(PurgeKeys{})
 	expectErr(t, err, ErrInvalidCommand)
+}
+
+func TestFailJobKeepsRemoteResponse(t *testing.T) {
+	s := NewState()
+	createJob(t, s, "j1", 3)
+	gen := claim(t, s, "j1", "w1", t0)
+	ref := PayloadRef{SHA256: sha(t, "respuesta"), Size: 9}
+
+	mustApply(t, s, FailJob{JobID: "j1", Generation: gen, At: t0, StatusCode: 404, Error: "respuesta del destino: 404", Result: ref})
+	j := mustJob(t, s, "j1")
+	if j.Status != StatusFailed || j.Result == nil || j.Result.SHA256 != ref.SHA256 || j.ResultStatusCode != 404 {
+		t.Fatalf("un fallo con respuesta remota debe conservarla: %+v", j)
+	}
+}
+
+func TestFailJobWithoutResponseHasNoResult(t *testing.T) {
+	s := NewState()
+	createJob(t, s, "j1", 3)
+	gen := claim(t, s, "j1", "w1", t0)
+
+	mustApply(t, s, FailJob{JobID: "j1", Generation: gen, At: t0, Error: "error de conexión"})
+	if j := mustJob(t, s, "j1"); j.Result != nil {
+		t.Fatalf("un fallo sin respuesta no debe tener resultado: %+v", j.Result)
+	}
+}
+
+func TestFailJobRejectsResultWithoutHTTPStatus(t *testing.T) {
+	s := NewState()
+	createJob(t, s, "j1", 3)
+	gen := claim(t, s, "j1", "w1", t0)
+
+	_, err := s.Apply(FailJob{JobID: "j1", Generation: gen, At: t0, StatusCode: 0, Error: "x", Result: PayloadRef{SHA256: sha(t, "x"), Size: 1}})
+	if err == nil {
+		t.Fatal("un resultado sin código HTTP debe rechazarse")
+	}
+}
+
+func sha(t *testing.T, s string) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }

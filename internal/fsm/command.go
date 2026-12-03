@@ -70,13 +70,16 @@ type RetryJob struct {
 	Error       string
 }
 
-// FailJob termina el trabajo sin más intentos.
+// FailJob termina el trabajo sin más intentos. Si el destino llegó a responder
+// (por ejemplo un 4xx), Result guarda esa respuesta. Si Result.SHA256 está
+// vacío, el trabajo no tiene resultado (D-08).
 type FailJob struct {
 	JobID      string
 	Generation uint64
 	At         time.Time
 	StatusCode int
 	Error      string
+	Result     PayloadRef
 }
 
 // CancelJob cancela un trabajo no terminal.

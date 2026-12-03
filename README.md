@@ -4,7 +4,7 @@
 
 Atlas Dispatch es un componente de OnnaSoft Atlas. Recibe solicitudes HTTP, las acepta solo después de haberlas persistido de forma replicada, responde `202 Accepted` y las ejecuta en segundo plano mediante workers que reutilizan conexiones HTTP. El estado de cada trabajo se mantiene en un cluster de tres nodos que usa consenso Raft, sin bases de datos ni brokers externos.
 
-> **Estado del proyecto:** en desarrollo. Cerradas: Fase 0 (decisiones) y Fase 1 (modelo de trabajos y máquina de estados, con tests). Implementadas con puntos abiertos: Fase 2 (almacenamiento; benchmark de motores pendiente de corrección), Fase 3 (cluster Raft de tres nodos) y Fase 4 (integración de trabajos; sin ejecución HTTP real, que es la Fase 5). Las fases 5 y 6 son diseño pendiente. Ninguna funcionalidad descrita como futura debe darse por implementada.
+> **Estado del proyecto:** en desarrollo. Cerradas: Fase 0 (decisiones) y Fase 1 (modelo de trabajos y máquina de estados, con tests). Implementadas con puntos abiertos: Fase 2 (almacenamiento; benchmark de motores pendiente de corrección), Fase 3 (cluster Raft de tres nodos), Fase 4 (integración de trabajos) y Fase 5 (ejecución HTTP con validación SSRF; sin límite de cola ni fetch de blobs entre nodos). La fase 6 es diseño pendiente. Ninguna funcionalidad descrita como futura debe darse por implementada.
 
 ---
 
@@ -462,28 +462,33 @@ Estructurados. Cada línea incluye el ID del trabajo, el número de intento, la 
 ├── go.mod
 ├── cmd/
 │   └── dispatchd/
-│       └── main.go          # proceso de un nodo: flags, transporte raft TCP, API HTTP
+│       └── main.go          # proceso de un nodo: flags, transporte raft TCP, API HTTP y worker
 ├── bench/
 │   └── storage/             # módulo Go separado: evaluación de bbolt frente a Pebble (Fase 2)
 └── internal/
-    ├── fsm/                 # Fase 1 y 2
+    ├── fsm/                 # Fases 1 y 2
     │   ├── types.go         # Job, Lease, Attempt, PayloadRef, Status, Outcome
-    │   ├── command.go       # comandos de la FSM (incluido PurgeKeys)
+    │   ├── command.go       # comandos de la FSM (incluidos PurgeKeys y FailJob con resultado)
     │   ├── fsm.go           # State, Apply, CheckInvariants
     │   └── snapshot.go      # codificación determinista del estado
     ├── storage/             # Fase 2
     │   ├── storage.go       # Dir: logs, snapshots y blobs de un nodo
     │   ├── logs.go          # raft.LogStore y StableStore sobre bbolt, con CRC32C por registro
     │   └── blobs.go         # payloads direccionados por SHA-256, escritura atómica con fsync
-    ├── requests/            # Fase 4: validación y canonicalización de peticiones
-    │   └── spec.go          # Parse, huella canónica, Idempotency-Key, UUIDv7
-    └── cluster/             # Fases 3 y 4
-        ├── machine.go       # adaptador raft.FSM sobre fsm.State
-        ├── codec.go         # codificación de comandos en el log
-        ├── node.go          # Open, Propose, mantenimiento (leases, purga, GC), Close
-        ├── worker.go        # reclamo, renovación de leases y registro del resultado
-        ├── backoff.go       # backoff exponencial con full jitter
-        └── http.go          # API /api/v1/requests y endpoints internos de blobs
+    ├── requests/            # Fase 4: validación, canonicalización y decodificación de peticiones
+    │   └── spec.go          # Parse, Decode, huella canónica, Idempotency-Key, UUIDv7
+    ├── cluster/             # Fases 3 y 4
+    │   ├── machine.go       # adaptador raft.FSM sobre fsm.State
+    │   ├── codec.go         # codificación de comandos en el log
+    │   ├── node.go          # Open, Propose, mantenimiento (leases, purga, GC), Close
+    │   ├── worker.go        # reclamo con admisión por host, renovación de leases y registro del resultado
+    │   ├── backoff.go       # backoff exponencial con full jitter
+    │   └── http.go          # API /api/v1/requests y endpoints internos de blobs
+    └── execution/           # Fase 5: ejecución HTTP
+        ├── policy.go        # validación SSRF de IPs efectivas (D-11)
+        ├── transport.go     # http.Transport compartido, sin proxy del entorno
+        ├── executor.go      # ejecución de una petición y clasificación D-08
+        └── gate.go          # límite de ejecuciones por host
 ```
 
 Los tests están junto al código que prueban (`*_test.go`). Las pruebas de procesos (`process_test.go`) compilan `cmd/dispatchd` y lanzan tres procesos reales.
@@ -626,7 +631,7 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 **Límites reconocidos (se cierran en la Fase 5 o después):**
 
-- **No hay ejecución HTTP real.** El `Executor` se inyecta. Las pruebas usan ejecutores falsos. La Fase 5 aporta el cliente HTTP, SSRF (D-11) y la clasificación de errores (D-08).
+- **La ejecución HTTP llegó en la Fase 5**, pero los workers del cluster se inyectan con un `Executor`; las pruebas de la Fase 4 usan ejecutores falsos.
 - **Solo el líder reclama.** Un worker de un follower recibe `ErrNotLeader` y no ejecuta nada. Tras una caída del líder no se ejecuta nada hasta que se elige otro. Repartir la ejecución entre followers exige reenviar los comandos de los workers.
 - **Los resultados no se replican por el protocolo de peers.** `GET .../result` responde `503` si el blob del resultado no está en el nodo que atiende la petición. Falta el fetch de blobs desde peers.
 - **Los blobs solo se replican al escribir la petición.** Los blobs de resultado se guardan en el nodo que ejecutó el trabajo.
@@ -635,15 +640,29 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 ### Fase 5 — Ejecución HTTP
 
-- [ ] Worker pool con límites globales y por host por nodo.
-- [ ] `http.Transport` compartido con la configuración de la sección 10.
-- [ ] Validación SSRF en `Control` del dialer y en cada redirección (D-11).
-- [ ] Límites de tamaño de petición y respuesta, y de tiempo por intento.
-- [ ] Clasificación de errores y reintentos con backoff exponencial y jitter (D-08).
-- [ ] Guardado de resultados como payloads.
-- [ ] `RetryJob` y `FailJob` según la clasificación.
+- [x] Worker pool con límites globales y por host por nodo. `Slots` limita las ejecuciones simultáneas del nodo (D-09). `execution.HostGate` limita las del mismo hostname y se consulta antes de reclamar, así que un host saturado no retiene plazas globales ni bloquea a los demás. Cubierto por `TestHostGateLimitsPerHostWithoutBlockingOthers` y `TestAdmitterDefersJobsWithoutBlockingOthers`.
+- [x] `http.Transport` compartido con la configuración de la sección 10: límites por host, conexiones idle, `TLSHandshakeTimeout`, `ResponseHeaderTimeout`, `IdleConnTimeout` y keep-alive. Sin proxy del entorno, para que cada conexión pase por la validación.
+- [x] Validación SSRF en `Control` del `net.Dialer` y en cada redirección (D-11). Se valida la IP efectiva de cada conexión. Bloquea loopback, privadas, CGNAT, link-local (metadata cloud), multicast, reservadas y NAT64 hacia IPv4 privada. Cubierto por `TestPolicyBlocksNonPublicAddresses`, `TestRedirectsAreFollowedAndRevalidated` y `TestPrivateDestinationIsBlockedWithoutConnecting` (también con `localhost`).
+- [x] Límites de tamaño de respuesta (1 MiB por defecto; se lee un byte más para detectar el exceso) y de tiempo por intento (30 s por defecto). Cubierto por `TestOversizedResponseIsBoundedAndFails` y `TestAttemptTimeoutIsRecoverableForIdempotentMethods`.
+- [x] Clasificación de errores y reintentos con backoff exponencial y jitter (D-08). Ver la tabla de la sección 10. Cubierto por `TestStatusClassification` y `TestTransportErrorRetriesOnlyIdempotentMethods`.
+- [x] Guardado de resultados como payloads. El cuerpo de un 2xx se guarda como resultado. El de un fallo definitivo con respuesta del destino (p. ej. un 404) también.
+- [x] `RetryJob` y `FailJob` según la clasificación. `FailJob` lleva ahora la respuesta remota opcional (`Result`). Un error interno al guardar el resultado se reintenta sin consumirlo.
 
-**Criterio:** ninguna petición llega a loopback, redes privadas ni metadata cloud, incluidas las que llegan por redirección o por cambio de DNS entre validación y conexión. Un `POST` con timeout no se reintenta salvo `retry_unsafe`. Un servidor que responde sin parar no agota la memoria.
+**Decisiones tomadas en esta fase:**
+
+- **Métodos reintentables.** GET, HEAD, PUT, DELETE y OPTIONS son idempotentes según RFC 9110 y se reintentan. POST y PATCH solo con `retry_unsafe`. La regla vale también para los 503 recibidos, no solo para los errores de transporte: un 503 a un POST no prueba que no se ejecutó.
+- **Códigos recuperables:** 408, 429, 500, 502, 503 y 504. El resto de 4xx, 501, 505 y demás 5xx son definitivos. El 500 se trata como recuperable porque suele ser un fallo transitorio; si no lo es, se agotan los intentos.
+- **Mensajes de error sin datos internos.** Los errores guardados en el trabajo no incluyen la URL ni la IP del destino, porque el trabajo es visible por API.
+
+**Límites reconocidos:**
+
+- **No hay límite de trabajos pendientes** (sección 11). El límite de ejecución sí existe; el de cola no.
+- **La validación DNS se prueba solo parcialmente.** Se comprueba que cada conexión pasa por `Control` y que un hostname que resuelve a loopback se bloquea. El caso de un DNS que cambia entre validación y conexión no se reproduce en pruebas sin un resolvedor controlado; la garantía viene de que la validación ocurre en cada conexión, no antes.
+- **El blob de la petición debe estar en el nodo que ejecuta.** Si no está (p. ej. el líder nuevo estuvo caído al replicarlo), el trabajo se reintenta hasta agotar intentos. El fetch de blobs desde peers no existe todavía.
+- **Los resultados se guardan solo en el nodo que ejecutó.** `GET .../result` en otro nodo responde `503`.
+- **Las cabeceras del usuario, incluida `Authorization`, se guardan en el blob sin cifrar.** El cifrado en reposo sigue pendiente (sección 11). No hay logs de ejecución que las copien.
+
+**Criterio:** ninguna petición llega a loopback, redes privadas ni metadata cloud, incluidas las que llegan por redirección. Un `POST` con timeout no se reintenta salvo `retry_unsafe`. Un servidor que responde sin parar no agota la memoria: la lectura se corta en 1 MiB. Pruebas: `internal/execution`, más `TestEndToEndHTTPJobs` con un nodo Raft real.
 
 ### Fase 6 — Operación del cluster
 

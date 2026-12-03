@@ -154,7 +154,7 @@ func (c *cluster3) running() []string {
 // post encarga una petición en un nodo y devuelve el código y el id devuelto.
 func (c *cluster3) post(id string, n int) (int, string) {
 	c.t.Helper()
-	body := fmt.Sprintf(`{"method":"POST","url":"https://example.com/hook/%d","body":"payload-%d"}`, n, n)
+	body := fmt.Sprintf(`{"method":"POST","url":"http://10.0.0.1:9/hook/%d","body":"payload-%d"}`, n, n)
 	resp, err := c.client.Post("http://"+c.procs[id].httpAddr+"/api/v1/requests", "application/json", strings.NewReader(body))
 	if err != nil {
 		c.t.Fatalf("POST a %s: %v", id, err)

@@ -23,12 +23,26 @@ type ExecutorFunc func(ctx context.Context, job fsm.Job) Result
 func (f ExecutorFunc) Execute(ctx context.Context, job fsm.Job) Result { return f(ctx, job) }
 
 // Result es el resultado de un intento. Err vacío significa éxito.
+//
+// Si Err no está vacío y Body no es nil, el destino respondió con un código
+// válido y el fallo es del destino (p. ej. un 404): la respuesta se guarda como
+// resultado del trabajo fallido.
 type Result struct {
 	StatusCode int    // código HTTP recibido o 0 si no hubo respuesta
-	Body       []byte // cuerpo de la respuesta: se guarda como blob de resultado
+	Body       []byte // cuerpo de la respuesta; nil si no hubo respuesta o no se guarda
 	Err        string // motivo del fallo
 	Retryable  bool   // si es true y quedan intentos, el trabajo se reintenta con backoff
 }
+
+// Admitter decide si un trabajo puede reclamarse ahora, antes de pedir el lease.
+// Si admite, devuelve la función que libera la plaza al terminar el intento. Así
+// un host saturado no retiene plazas globales: sus trabajos se omiten.
+type Admitter interface {
+	Admit(job fsm.Job) (release func(), ok bool)
+}
+
+// claimBatch es cuántos candidatos se revisan en cada ciclo de reclamo.
+const claimBatch = 128
 
 // WorkerOptions configura un worker.
 type WorkerOptions struct {
@@ -37,6 +51,7 @@ type WorkerOptions struct {
 	LeaseDuration time.Duration // duración del lease que concede cada reclamo
 	Poll          time.Duration // cada cuánto busca trabajos reclamables
 	Timeout       time.Duration // tiempo máximo para confirmar cada comando
+	Admit         Admitter      // límite por host; nil significa sin límite adicional
 }
 
 // Worker reclama trabajos, los ejecuta y registra el resultado. Solo reclama
@@ -116,22 +131,31 @@ func (w *Worker) fill() {
 		default:
 			return
 		}
-		job, gen, ok := w.claimOne()
+		job, gen, release, ok := w.claimOne()
 		if !ok {
 			<-w.sem
 			return
 		}
 		w.runs.Add(1)
-		go w.run(job, gen)
+		go w.run(job, gen, release)
 	}
 }
 
-// claimOne intenta reclamar uno de los trabajos locales reclamables. Si otro
-// reclamo gana la carrera, el comando se rechaza y se prueba el siguiente.
-func (w *Worker) claimOne() (fsm.Job, uint64, bool) {
-	for _, cand := range w.node.Machine().Claimable(time.Now().UTC(), 32) {
+// claimOne intenta reclamar uno de los trabajos locales reclamables. Antes de
+// cada reclamo consulta al Admitter; si otro reclamo gana la carrera, el comando
+// se rechaza y se prueba el siguiente.
+func (w *Worker) claimOne() (fsm.Job, uint64, func(), bool) {
+	for _, cand := range w.node.Machine().Claimable(time.Now().UTC(), claimBatch) {
 		if w.ctx.Err() != nil {
 			break
+		}
+		release := func() {}
+		if w.opt.Admit != nil {
+			rel, ok := w.opt.Admit.Admit(cand)
+			if !ok {
+				continue
+			}
+			release = rel
 		}
 		res, err := w.node.Propose(fsm.ClaimJob{
 			JobID:         cand.ID,
@@ -140,25 +164,28 @@ func (w *Worker) claimOne() (fsm.Job, uint64, bool) {
 			At:            time.Now().UTC(),
 			LeaseDuration: w.opt.LeaseDuration,
 		}, w.opt.Timeout)
-		if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotLeader) {
-			break
-		}
 		if err != nil {
+			release()
+			if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotLeader) {
+				break
+			}
 			continue
 		}
 		job, ok := w.node.Machine().Get(cand.ID)
 		if !ok {
+			release()
 			continue
 		}
-		return job, res.Generation, true
+		return job, res.Generation, release, true
 	}
-	return fsm.Job{}, 0, false
+	return fsm.Job{}, 0, nil, false
 }
 
 // run ejecuta un trabajo reclamado mientras renueva su lease.
-func (w *Worker) run(job fsm.Job, gen uint64) {
+func (w *Worker) run(job fsm.Job, gen uint64, release func()) {
 	defer w.runs.Done()
 	defer func() { <-w.sem }()
+	defer release()
 
 	ctx, cancel := context.WithCancel(w.ctx)
 	defer cancel()
@@ -208,52 +235,69 @@ func (w *Worker) renew(ctx context.Context, cancel context.CancelFunc, id string
 	}
 }
 
-// finish registra el resultado del intento. Un fallo al guardar el resultado se
-// registra como fallo del trabajo. Si el lease ya venció, la FSM lo rechaza.
+// finish registra el resultado del intento:
+//   - éxito: la respuesta se guarda como blob y se confirma CompleteJob;
+//   - fallo recuperable con intentos restantes: RetryJob con backoff;
+//   - fallo definitivo: FailJob, con la respuesta remota como resultado si la hubo.
+//
+// Un fallo al guardar el resultado es interno: se reintenta sin consumir el
+// resultado (D-08).
 func (w *Worker) finish(job fsm.Job, gen uint64, res Result) {
 	now := time.Now().UTC()
-	if res.Err == "" && !validStatus(res.StatusCode) {
-		res.Err = fmt.Sprintf("código de estado inválido: %d", res.StatusCode)
-	}
 	if res.Err == "" {
-		sha, err := w.node.Blobs().Put(res.Body)
-		if err != nil {
-			res.Err = "no se pudo guardar el resultado: " + err.Error()
-		} else {
-			w.node.Propose(fsm.CompleteJob{
-				JobID:      job.ID,
-				Generation: gen,
-				At:         now,
-				StatusCode: res.StatusCode,
-				Result:     fsm.PayloadRef{SHA256: sha, Size: int64(len(res.Body))},
-			}, w.opt.Timeout)
+		if !validHTTPStatus(res.StatusCode) {
+			w.finish(job, gen, Result{Err: fmt.Sprintf("código de estado inválido: %d", res.StatusCode)})
 			return
 		}
+		sha, err := w.node.Blobs().Put(res.Body)
+		if err != nil {
+			w.finish(job, gen, Result{Err: "no se pudo guardar el resultado: " + err.Error(), Retryable: true})
+			return
+		}
+		w.propose(fsm.CompleteJob{
+			JobID:      job.ID,
+			Generation: gen,
+			At:         now,
+			StatusCode: res.StatusCode,
+			Result:     fsm.PayloadRef{SHA256: sha, Size: int64(len(res.Body))},
+		})
+		return
 	}
-	if res.Err == "" {
-		res.Err = "error desconocido"
-	}
+
 	if res.Retryable && job.Attempts < job.MaxAttempts {
 		avail := now.Add(Backoff(job.Attempts, w.node.timing.BackoffBase, w.node.timing.BackoffMax))
-		w.node.Propose(fsm.RetryJob{
+		w.propose(fsm.RetryJob{
 			JobID:       job.ID,
 			Generation:  gen,
 			At:          now,
 			AvailableAt: avail,
 			StatusCode:  res.StatusCode,
 			Error:       res.Err,
-		}, w.opt.Timeout)
+		})
 		return
 	}
-	w.node.Propose(fsm.FailJob{
+
+	var ref fsm.PayloadRef
+	if res.Body != nil && validHTTPStatus(res.StatusCode) {
+		if sha, err := w.node.Blobs().Put(res.Body); err == nil {
+			ref = fsm.PayloadRef{SHA256: sha, Size: int64(len(res.Body))}
+		}
+	}
+	w.propose(fsm.FailJob{
 		JobID:      job.ID,
 		Generation: gen,
 		At:         now,
 		StatusCode: res.StatusCode,
 		Error:      res.Err,
-	}, w.opt.Timeout)
+		Result:     ref,
+	})
 }
 
-// validStatus indica si code es un código HTTP válido (100–599), o 0 para
-// fallos sin respuesta.
-func validStatus(code int) bool { return code >= 100 && code <= 599 }
+// propose confirma un comando de fin de intento. Si el lease ya no es nuestro,
+// la FSM lo rechaza y el resultado se descarta.
+func (w *Worker) propose(cmd fsm.Command) {
+	w.node.Propose(cmd, w.opt.Timeout)
+}
+
+// validHTTPStatus indica si code es un código HTTP válido (100–599).
+func validHTTPStatus(code int) bool { return code >= 100 && code <= 599 }

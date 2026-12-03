@@ -17,6 +17,7 @@ import (
 
 	"github.com/hashicorp/raft"
 	"github.com/onnasoft/dispatch/internal/cluster"
+	"github.com/onnasoft/dispatch/internal/execution"
 )
 
 func main() {
@@ -29,6 +30,10 @@ func main() {
 		bootstrap = flag.Bool("bootstrap", false, "forma el cluster con los miembros de -peers; ignorado si ya existe estado")
 		heartbeat = flag.Duration("heartbeat", time.Second, "intervalo de heartbeat de raft")
 		timeout   = flag.Duration("timeout", 5*time.Second, "tiempo máximo para confirmar una escritura")
+		slots     = flag.Int("slots", 4, "ejecuciones simultáneas por nodo (D-09)")
+		hostSlots = flag.Int("host-slots", 2, "ejecuciones simultáneas por host de destino")
+		attempt   = flag.Duration("attempt-timeout", 30*time.Second, "tiempo máximo por intento HTTP")
+		maxResp   = flag.Int64("max-response", 1<<20, "tamaño máximo de la respuesta HTTP en bytes")
 	)
 	flag.Parse()
 	if *id == "" || *dataDir == "" || *raftAddr == "" || *httpAddr == "" || *peersArg == "" {
@@ -65,6 +70,16 @@ func main() {
 			log.Fatalf("dispatchd: bootstrap: %v", err)
 		}
 	}
+
+	exec := execution.NewExecutor(node.Blobs(), execution.ExecutorOptions{
+		AttemptTimeout: *attempt,
+		MaxResponse:    *maxResp,
+	})
+	node.StartWorker(exec, cluster.WorkerOptions{
+		Slots:   *slots,
+		Timeout: *timeout,
+		Admit:   execution.NewHostGate(node.Blobs(), *hostSlots),
+	})
 
 	api := cluster.NewAPI(node, cluster.APIOptions{Self: raft.ServerID(*id), Peers: httpPeers, Timeout: *timeout})
 	srv := &http.Server{Addr: *httpAddr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second}

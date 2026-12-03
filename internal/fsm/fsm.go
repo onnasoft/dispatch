@@ -260,6 +260,9 @@ func (s *State) fail(c FailJob) error {
 	if c.JobID == "" || c.At.IsZero() || !validStatus(c.StatusCode) {
 		return fmt.Errorf("%w: FailJob", ErrInvalidCommand)
 	}
+	if c.Result.SHA256 != "" && !validHTTPStatus(c.StatusCode) {
+		return fmt.Errorf("%w: FailJob con resultado requiere un código HTTP", ErrInvalidCommand)
+	}
 	j, err := s.owned(c.JobID, c.Generation)
 	if err != nil {
 		return err
@@ -270,6 +273,10 @@ func (s *State) fail(c FailJob) error {
 
 	closeAttempt(j, c.At, OutcomeFailed, c.StatusCode, c.Error)
 	j.Status = StatusFailed
+	if c.Result.SHA256 != "" {
+		result := c.Result
+		j.Result = &result
+	}
 	j.ResultStatusCode = c.StatusCode
 	j.LastError = c.Error
 	touch(j, c.At)

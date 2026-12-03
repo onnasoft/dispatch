@@ -123,3 +123,37 @@ func TestNewIDIsUUIDv7(t *testing.T) {
 		t.Fatalf("prefijo temporal %s; se esperaba %s", got[:8]+got[9:13], want)
 	}
 }
+
+func TestDecodeRebuildsValidatedRequest(t *testing.T) {
+	raw := []byte(`{"method":"put","url":"https://example.com/a?b=1","headers":{"X-Trace":"abc"},"body":"hola","options":{"retry_unsafe":true,"max_attempts":4}}`)
+	p, err := Parse(raw, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Decode(p.Blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Method != "PUT" || s.URL != "https://example.com/a?b=1" || string(s.Body) != "hola" {
+		t.Fatalf("decodificado: %+v", s)
+	}
+	if len(s.Headers) != 1 || s.Headers[0].Name != "x-trace" || s.Headers[0].Value != "abc" {
+		t.Fatalf("cabeceras: %+v", s.Headers)
+	}
+	if !s.RetryUnsafe || s.MaxAttempts != 4 {
+		t.Fatalf("opciones: %+v", s)
+	}
+}
+
+func TestDecodeRejectsForeignOrCorruptBlobs(t *testing.T) {
+	bad := map[string]string{
+		"JSON roto":           `{"method":`,
+		"campo desconocido":   `{"method":"GET","url":"https://e.com","x":1}`,
+		"método no permitido": `{"method":"CONNECT","url":"https://e.com","headers":null,"body":null,"max_attempts":1,"retry_unsafe":false}`,
+	}
+	for name, s := range bad {
+		if _, err := Decode([]byte(s)); err == nil {
+			t.Errorf("%s: debería rechazarse", name)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 
@@ -220,5 +221,61 @@ func TestBackoffStaysWithinBoundsAndGrows(t *testing.T) {
 	}
 	if same == 100 {
 		t.Fatal("el backoff no tiene jitter")
+	}
+}
+
+func TestFailureKeepsRemoteResponse(t *testing.T) {
+	h := newHarness(t, 3, nil)
+	h.timing = workerTiming
+	h.bootstrap()
+	_, ln := h.leader()
+
+	notFound := ExecutorFunc(func(ctx context.Context, job fsm.Job) Result {
+		return Result{StatusCode: 404, Body: []byte("no existe"), Err: "respuesta del destino: 404"}
+	})
+	w := ln.StartWorker(notFound, WorkerOptions{Slots: 1, Poll: 10 * time.Millisecond})
+	defer w.Stop()
+
+	submit(t, ln, "remoto", 3)
+	job := waitStatus(t, h, "remoto", 10*time.Second, fsm.StatusFailed)
+	if job.Result == nil || job.ResultStatusCode != 404 {
+		t.Fatalf("un 404 debe quedar como resultado del trabajo fallido: %+v", job)
+	}
+	body, err := ln.Blobs().Get(job.Result.SHA256)
+	if err != nil || string(body) != "no existe" {
+		t.Fatalf("cuerpo guardado: %q, %v", body, err)
+	}
+}
+
+// denyPrefix rechaza los trabajos cuyo ID empieza por "bloq" y admite el resto.
+type denyPrefix struct{}
+
+func (denyPrefix) Admit(job fsm.Job) (func(), bool) {
+	if strings.HasPrefix(job.ID, "bloq") {
+		return nil, false
+	}
+	return func() {}, true
+}
+
+func TestAdmitterDefersJobsWithoutBlockingOthers(t *testing.T) {
+	h := newHarness(t, 3, nil)
+	h.timing = workerTiming
+	h.bootstrap()
+	_, ln := h.leader()
+
+	ok := ExecutorFunc(func(ctx context.Context, job fsm.Job) Result {
+		return Result{StatusCode: 200, Body: []byte("ok")}
+	})
+	w := ln.StartWorker(ok, WorkerOptions{Slots: 2, Poll: 10 * time.Millisecond, Admit: denyPrefix{}})
+	defer w.Stop()
+
+	submit(t, ln, "bloqueado", 3)
+	submit(t, ln, "libre", 3)
+	waitStatus(t, h, "libre", 10*time.Second, fsm.StatusCompleted)
+
+	time.Sleep(100 * time.Millisecond) // varios ciclos de reclamo
+	job, _ := ln.Machine().Get("bloqueado")
+	if job.Status != fsm.StatusPending || len(job.History) != 0 {
+		t.Fatalf("un trabajo no admitido no debe reclamarse: %+v", job)
 	}
 }
