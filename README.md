@@ -585,11 +585,11 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 ### Fase 3 — Prototipo Raft de tres nodos
 
-- [ ] Integrar `hashicorp/raft` con transporte entre procesos.
-- [ ] Reenvío de operaciones al líder desde followers (D-02).
-- [ ] Respuesta `503` cuando no hay quórum o líder.
-- [ ] Arranque, unión de nodos y bootstrap del cluster.
-- [ ] Pruebas de fallo: caída del líder, caída de followers, pérdida de quórum, reinicio de nodos, partición de red, sincronización de un nodo atrasado mediante snapshot.
+- [x] Integrar `hashicorp/raft` con transporte. `internal/cluster`: el transporte TCP de raft funciona con sockets reales; el transporte en memoria se usa para cortar enlaces en las pruebas. Pendiente: ejecutar los tres nodos como procesos separados (el arnés los mantiene en un mismo proceso).
+- [ ] Reenvío de operaciones al líder desde followers (D-02). `Propose` devuelve `NotLeaderError` con la dirección del líder. El reenvío real necesita el endpoint HTTP de la Fase 5.
+- [ ] Respuesta `503` cuando no hay quórum o líder. `Propose` devuelve `ErrUnavailable` y `NotLeaderError`. La traducción a HTTP llega con la API.
+- [x] Arranque, unión de nodos y bootstrap. `Bootstrap` y `AddVoter`, probados con un cluster que crece de uno a tres votantes.
+- [x] Pruebas de fallo: caída del líder, caída de followers, pérdida de quórum, reinicio de nodos (recuperan desde disco), partición de red y sincronización de un nodo atrasado mediante snapshot (se verifica que se restaura un snapshot).
 
 **Criterio:** con un nodo caído el cluster sigue aceptando escrituras. Con dos caídos responde `503` y no confirma ninguna escritura. Tras recuperarse, los tres nodos tienen el mismo estado. Las pruebas de partición se ejecutan en un transporte que permita cortar enlaces de forma controlada.
 
