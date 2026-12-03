@@ -1,0 +1,42 @@
+package storage
+
+import (
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/hashicorp/raft"
+)
+
+// SnapshotsRetain es el número de snapshots que se conservan en disco.
+const SnapshotsRetain = 2
+
+// Dir es el directorio de datos de un nodo: raft.db (log y estado estable) y
+// snapshots/ (snapshots con CRC64 de raft).
+type Dir struct {
+	Logs      *Logs
+	Snapshots raft.SnapshotStore
+}
+
+// Open abre o crea el directorio de datos.
+func Open(dir string) (*Dir, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	logs, err := OpenLogs(filepath.Join(dir, "raft.db"))
+	if err != nil {
+		return nil, err
+	}
+	// raft crea su subdirectorio snapshots/ dentro de dir.
+	snaps, err := raft.NewFileSnapshotStore(dir, SnapshotsRetain, io.Discard)
+	if err != nil {
+		logs.Close()
+		return nil, err
+	}
+	return &Dir{Logs: logs, Snapshots: snaps}, nil
+}
+
+// Close cierra el log. Los snapshots no requieren cierre.
+func (d *Dir) Close() error {
+	return d.Logs.Close()
+}

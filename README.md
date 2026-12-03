@@ -502,13 +502,84 @@ Cada fase tiene criterios de aceptación. Una fase no se da por cerrada hasta cu
 
 ### Fase 2 — Almacenamiento local, snapshots y recuperación
 
-- [ ] Evaluar backends embebidos (BoltDB/bbolt y alternativas como Pebble) con una prueba comparativa: escritura con `fsync`, lectura, tamaño en disco y recuperación tras corte.
-- [ ] Implementar `raft.LogStore` y `raft.StableStore` sobre el backend elegido.
-- [ ] Serializar y deserializar el estado de la FSM para snapshots.
-- [ ] Implementar `Snapshot` y `Restore` de la FSM.
-- [ ] Persistir términos y votos.
-- [ ] Detectar corrupción: checksum por registro y por snapshot.
-- [ ] Compactación del log tras snapshot.
+- [x] Evaluar backends embebidos (BoltDB/bbolt y alternativas como Pebble) con una prueba comparativa: escritura con `fsync`, lectura, tamaño en disco y recuperación tras corte. Resultados abajo; código en `bench/storage/`.
+- [x] Implementar `raft.LogStore` y `raft.StableStore` sobre bbolt. `internal/storage/logs.go` envuelve `raft-boltdb/v2`.
+- [x] Serializar y deserializar el estado de la FSM para snapshots. `EncodeSnapshot` / `DecodeSnapshot` / `Restore` en `internal/fsm/snapshot.go`: JSON con orden determinista y versión de formato.
+- [ ] Adaptar `Snapshot` y `Restore` a la interfaz `raft.FSM`. Pendiente de la Fase 3, porque `Apply` debe recibir `*raft.Log`. Los métodos de estado ya están listos.
+- [x] Persistir términos y votos. Van por el `StableStore` de bbolt y se comprueba que sobreviven a reabrir.
+- [x] Detectar corrupción: CRC32C por registro del log (`Logs.GetLog` devuelve `ErrCorruptLog`), CRC64 por snapshot (verificado por el `FileSnapshotStore` de raft, con prueba de corrupción) y comprobación de invariantes al decodificar.
+- [x] Compactación del log: `DeleteRange` probado. El disparo automático tras cada snapshot lo hará raft en la Fase 3.
+
+#### Resultados de la evaluación de backends
+
+Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 hilos), 61 GB RAM, NVMe de consumo, ext4, Linux 7.0. Versiones: bbolt v1.5.0, Pebble v1.1.5. Single-node, sin red ni Raft.
+
+**Escenario**: 100 000 trabajos de 1 KB de metadatos, sin payloads. Por trabajo: crear (2 mutaciones), reclamar (1 lectura + 3 mutaciones), renovar (1), finalizar (3), 2 consultas de estado y 1 de resultado cada 5 trabajos. Un índice de pendientes y uno de activos en ambos motores. Cada operación lógica es atómica y confirma con `fsync`. Se ejecutan 100 workers repartidos en concurrencia 1, 8, 32 y 100, en dos modalidades: escritura individual, y agrupación de hasta 100 operaciones por commit.
+
+**Rendimiento y latencia** (jobs completos por segundo; p99 en ms):
+
+| Concurrencia | bbolt individual | bbolt batch 100 | Pebble individual | Pebble batch 100 |
+|---:|---:|---:|---:|---:|
+| Jobs/s, c=1 | 8 146 | 7 484 | 10 783 | 10 932 |
+| Jobs/s, c=8 | 8 446 | 17 204 | 13 357 | 13 061 |
+| Jobs/s, c=32 | 7 937 | 37 763 | 13 146 | 12 651 |
+| Jobs/s, c=100 | 7 345 | **51 357** | 12 653 | 12 751 |
+| p99 reclamar, c=1 | 0,149 | 0,149 | **0,077** | **0,074** |
+| p99 reclamar, c=8 | 1,297 | **0,434** | 0,929 | 0,907 |
+| p99 reclamar, c=100 | 5,939 | **1,113** | 8,800 | 8,757 |
+| p99 consulta de estado, c=100 | **0,011** | 0,214 | 8,761 | 8,777 |
+| CPU (núcleos), c=100 | 1,77 | 3,17 | 4,34 | 4,38 |
+
+**Otras métricas:**
+
+| Métrica | bbolt | Pebble |
+|---|---|---|
+| Crear, c=1 (ops/s) | 32 324 | 192 894 |
+| Reabrir con 100 000 pendientes | 0,05–0,13 ms | 2,8–9,9 ms |
+| Recorrer los 100 000 pendientes y leer cada trabajo | 110–134 ms | 280–392 ms |
+| Reabrir con 100 000 completados | 0,05–0,08 ms | 4–8 ms |
+| RAM, RSS máximo | 249–263 MB¹ | 90–104 MB |
+| Disco con datos no comprimibles | 2,18 KB/trabajo | 1,84 KB/trabajo² |
+| Compactaciones (c=100, individual) | — | 25; deuda 16 MB al final |
+| Integridad, 16 de 16 ejecuciones | ok | ok |
+
+¹ bbolt mapea el fichero en memoria y sus páginas cuentan en el RSS.
+² Pebble aún tenía deuda de compactación al terminar.
+
+**Lectura de los resultados:**
+
+- Escritura individual: Pebble es mucho más rápido con un solo escritor (6 veces más creaciones por segundo que bbolt con c=1). Con concurrencia, Pebble agrupa los commits de forma nativa, pero su rendimiento se queda en ~13 000 jobs/s y su latencia de lectura y reclamo sube a varios milisegundos con c≥32.
+- Agrupación: bbolt escala con la concurrencia cuando agrupa operaciones, hasta 51 000 jobs/s con c=100 y p99 de reclamo ~1 ms. Con c=1 no hay nada que agrupar y el rendimiento es el mismo que sin agrupar.
+- El agrupador de Pebble casi nunca agrupa (tamaño medio de lote 1,0–1,1), porque el commit es más rápido que la cola se llena. Pebble en modo batch pierde su agrupación nativa y no gana nada a cambio: por eso sus dos modalidades son casi iguales.
+- Lecturas: bbolt responde en microsegundos y no compite con las escrituras. Con Pebble, la latencia de consulta de estado sube con la concurrencia de escritura hasta ~9 ms de p99 con c=100. No he identificado la causa; no lo atribuyo a nada concreto.
+- Recuperación: bbolt reabre casi al instante y recorre los pendientes unas tres veces más rápido. Pebble reabre en milisegundos y recorre más lento.
+- Recursos: Pebble usa unos 150 MB menos de RAM. En disco, con datos no comprimibles, la diferencia es pequeña (1,84 frente a 2,18 KB por trabajo).
+
+**Limitaciones de la medición:**
+
+- El `fsync` es casi gratuito en este disco: `dd oflag=dsync` escribe 1 KB en ~1 µs. Por eso bbolt individual no nota la diferencia con y sin `fsync`. Con un disco de 1 a 10 ms por `fsync`, las cifras de escritura durable cambiarían mucho. Hay que repetir la prueba en el hardware de producción.
+- Compresión: con el relleno determinista, Pebble comprimía casi todo (274 bytes por trabajo). Esa cifra no es representativa. Las cifras de disco válidas son las de datos no comprimibles (`-random`). Los metadatos reales (JSON con IDs y fechas) tendrán una compresión intermedia.
+- IOPS: se miden las llamadas de E/S del proceso (`/proc/self/io`), no las operaciones del dispositivo. Los contadores del dispositivo no reflejan bien los `fsync` aquí. Los MB escritos al almacenamiento salen 0 y no son fiables; no los uso.
+- Caché de Pebble: usa la configuración por defecto (8 MB). El contador de tamaño de caché aparece a 0 al final de la carga, y no he investigado por qué.
+- Modalidades no simétricas: en individual, cada motor usa su propia concurrencia (bbolt serializa a sus escritores; Pebble agrupa). En batch, el agrupador es el mismo para ambos, y es un único escritor secuencial. Por eso la comparación entre modalidades es informativa, pero no equivalente entre motores.
+- Single-node, sin red ni Raft. En el cluster, cada commit tendrá además la latencia de replicación.
+- **No ejecutada**: la prueba de resistencia prolongada (1 000 000 de trabajos, varias horas, medición de crecimiento). Requiere un modo de ciclos continuos que todavía no existe en `bench/storage`.
+
+**Decisión: bbolt**, elegida por el responsable del proyecto tras la auditoría. La auditoría de la metodología (sección siguiente) encontró que la comparación de modalidades batch no es justa: el tamaño de lote real era de 50 en bbolt y de 1 en Pebble, y la configuración de caché de Pebble estaba por debajo de los datos. Las cifras de Pebble quedan como referencia. Las pruebas de batch con el plan corregido siguen pendientes: si contradicen esta decisión, se revisará.
+
+**Auditoría de la metodología (pendiente de corrección):**
+
+- *Batch 100 no agrupa 100 operaciones.* El agrupador toma lo que haya en cola y no espera a llenar el lote. Tamaño medio real: bbolt 1,0 / 3,4 / 15,8 / 50,0 para c=1 / 8 / 32 / 100; Pebble, 1,0–1,1 en todas.
+- *Pebble en modo batch pierde su agrupación nativa.* Un único goroutine hace todos los commits. Por eso sus dos modalidades son casi iguales y la comparación batch frente a individual no es válida para Pebble.
+- *Las latencias de batch incluyen la espera en cola, las individuales no.* En individual, bbolt además espera el lock de escritor (serializa a sus escritores). Las cifras no son directamente comparables.
+- *"Reclamar" es una operación compuesta* (lectura + escritura). Su p50 coincide con el de la consulta de estado: la lectura domina.
+- *Durabilidad*: ambos confirman solo tras el `fsync`. Verificado con `strace`: bbolt hace 2 `fdatasync` por commit. Pebble comparte un `fsync` del WAL entre varios batches concurrentes (0,4 por operación en individual), y además sincroniza en los flush y compactaciones.
+- *Caché de Pebble*: la configuración por defecto es de 8 MB para ~100 MB de datos. Casi todas las lecturas fallan en caché y compiten por los locks de sus shards. Con 512 MB, la mediana de lectura baja de 5,1 ms a 0,048 ms, y el p99 de 16 ms a 4,4 ms.
+- *Lectura de bbolt bajo escritura*: cada transacción de lectura toma `metalock`, un mutex global, al abrirse y al cerrarse. Con 100 lectores concurrentes, el p99 llega a ~9 ms incluso con escritores activos. No es un problema de remapeo: se descartó con un mapa preasignado.
+- *IOPS* son llamadas de E/S del proceso, no del dispositivo, y el MB escrito sale 0. No son métricas válidas.
+- *La recuperación tras SIGKILL* comprueba que cada `ack` sigue presente, pero no que cada operación lógica esté completa o ausente.
+
+
 
 **Criterio:** un snapshot restaurado produce un estado idéntico al original (comparación profunda). Un corte de energía simulado no pierde comandos confirmados. Un archivo corrupto se detecta y no se carga en silencio.
 

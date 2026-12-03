@@ -324,6 +324,11 @@ func checkJob(id string, j *Job) error {
 	if j.Version < 1 {
 		return fail("versión %d inválida", j.Version)
 	}
+	switch j.Status {
+	case StatusPending, StatusProcessing, StatusCompleted, StatusFailed, StatusCancelled:
+	default:
+		return fail("estado %q desconocido", j.Status)
+	}
 
 	processing := j.Status == StatusProcessing
 	if processing != (j.Lease != nil) {
