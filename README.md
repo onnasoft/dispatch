@@ -313,9 +313,17 @@ Respuesta `202` (o `200` si es replay de una `Idempotency-Key`):
 
 Si el nodo que recibe la petición no es el líder, la reenvía. Un solo salto.
 
+El `202` incluye la cabecera `X-Dispatch-Index`: el índice del log donde quedó confirmado el trabajo. Un cliente que quiera leer su propia escritura la envía como `X-Dispatch-Min-Index` en la consulta. Ver "Consultar estado".
+
 ### Consultar estado
 
 `GET /api/v1/requests/{id}`
+
+Sin cabeceras, la consulta se sirve desde el nodo que la recibe. Si ese nodo va atrasado, espera hasta 500 ms a ponerse al día antes de responder `404`, y solo si el trabajo podría estar en ese tramo. Un trabajo inexistente con el nodo al día responde `404` sin esperar.
+
+Con `X-Dispatch-Min-Index: <índice>` (el valor de `X-Dispatch-Index` del `POST`), el nodo espera hasta 500 ms a aplicar ese índice. Si lo consigue, responde normalmente y el trabajo existe. Si no, reenvía la consulta al líder. Si el propio nodo ya es el líder y no llega a aplicarlo, responde `503` con `Retry-After: 1`. Un valor que no sea un entero sin signo responde `400`.
+
+Limitación sin cabecera: un follower que aún no conoce el commit más reciente del líder puede responder `404` a un trabajo que ya existe. Solo la cabecera `X-Dispatch-Min-Index` cierra esa ventana.
 
 ```json
 {
@@ -855,12 +863,13 @@ Prueba `TestLoadAPI` (`DISPATCH_LOAD=1`): cluster de tres nodos con la API HTTPS
 | Latencia de `POST` (`202`), p50 / p95 / p99 | 7,1 ms / 14,9 ms / 22,2 ms | p99 < 50 ms en red local |
 | Latencia de consulta de estado, p50 / p95 / p99 | 0,6 ms / 4,8 ms / 7,9 ms | p99 < 10 ms |
 | Throughput de aceptación | 1756 POST/s | No hay objetivo; se espera que sea bajo, porque el líder serializa |
-| Consultas que devuelven 404 justo tras un `202` | 548 de 2000 (27 %) | Ninguno previsto (ver abajo) |
+| Consultas que devuelven 404 justo tras un `202`, sin cabecera | 223 de 2000 (11 %) | Ninguno con `X-Dispatch-Min-Index` (ver abajo) |
+| Igual, con `X-Dispatch-Min-Index` | 0 de 2000 (2 ejecuciones) | 0 |
 
 **Cómo leer estas cifras:**
 
 - Miden el coste de la API, el cifrado HTTPS, la replicación del log y el reenvío entre nodos, en un solo equipo. No miden la red. Con red real, la latencia de quórum sube con el RTT entre nodos. Esa parte queda sin medir.
-- **Lecturas desactualizadas.** Las consultas se sirven desde el nodo que recibe la petición, y un follower puede no haber aplicado aún la entrada recién confirmada. Un cliente que hace `POST` y después `GET` sobre otro nodo puede recibir 404 durante unos milisegundos. Opciones que quedan por decidir: reintentar el 404 durante una ventana corta, o servir las consultas desde el líder, o esperar a un índice mínimo de lectura. Hasta decidirlo, los clientes deben tratar el 404 justo tras el `202` como transitorio.
+- **Lecturas desactualizadas.** Las consultas se sirven desde el nodo que recibe la petición, y un follower puede no haber aplicado aún la entrada recién confirmada. Un cliente que hace `POST` y después `GET` sobre otro nodo puede recibir 404 durante unos milisegundos. El cliente evita esto con `X-Dispatch-Min-Index`. Sin esa cabecera, el nodo espera solo si va atrasado (ver "Consultar estado"). Sin cabecera, la espera por hueco redujo los 404 de 548 a 223 por cada 2000 consultas. Los 223 restantes son la ventana del heartbeat, que solo cubre la cabecera. Con la cabecera, 0 en dos ejecuciones de `TestLoadAPI` con `DISPATCH_LOAD_TOKEN=1`. Las cifras son de un solo equipo y transporte en memoria.
 
 ### Lo que no se espera
 

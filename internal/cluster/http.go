@@ -35,6 +35,10 @@ type APIOptions struct {
 	// MaxPending limita los trabajos pendientes del cluster (por defecto 10 000).
 	// Al alcanzarlo, POST responde 503 con Retry-After.
 	MaxPending int
+	// ReadWait es el tiempo máximo que una consulta con token espera a que el nodo
+	// aplique el índice pedido (por defecto 500 ms). Pasado ese tiempo, reenvía al
+	// líder, o responde 503 si el propio nodo es el líder.
+	ReadWait time.Duration
 	// Client hace las peticiones a los peers. Debe presentar el certificado del
 	// nodo y verificar la CA del cluster (mTLS). Si es nil, usa las raíces del
 	// sistema: no confía en la CA del cluster, así que los peers fallan cerrado.
@@ -58,6 +62,9 @@ func NewAPI(node *Node, opt APIOptions) *API {
 	}
 	if opt.MaxPending == 0 {
 		opt.MaxPending = 10_000
+	}
+	if opt.ReadWait == 0 {
+		opt.ReadWait = 500 * time.Millisecond
 	}
 	client := opt.Client
 	if client == nil {
@@ -230,7 +237,7 @@ func (a *API) createRequest(w http.ResponseWriter, r *http.Request) {
 		cmd.IdempotencyKey = key
 		cmd.Fingerprint = p.Fingerprint
 	}
-	res, err := a.node.Propose(cmd, a.opt.Timeout)
+	res, idx, err := a.node.ProposeIndex(cmd, a.opt.Timeout)
 	switch {
 	case err == nil:
 		code := http.StatusAccepted
@@ -239,6 +246,7 @@ func (a *API) createRequest(w http.ResponseWriter, r *http.Request) {
 		} else {
 			a.node.Metrics().RequestsReceived.Inc()
 		}
+		w.Header().Set(IndexHeader, strconv.FormatUint(idx, 10))
 		writeJSON(w, code, CreateResponse{ID: res.JobID, Created: res.Created})
 	case errors.Is(err, ErrNotLeader):
 		a.forward(w, r, http.MethodPost, "/api/v1/requests", raw)
@@ -357,12 +365,52 @@ func (a *API) forward(w http.ResponseWriter, r *http.Request, method, path strin
 	}
 	defer resp.Body.Close()
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	if idx := resp.Header.Get(IndexHeader); idx != "" {
+		w.Header().Set(IndexHeader, idx)
+	}
 	w.WriteHeader(resp.StatusCode)
 	io.Copy(w, resp.Body)
 }
 
+// IndexHeader lleva en la respuesta de POST el índice del log donde quedó el
+// trabajo. MinIndexHeader lo devuelve el cliente en su GET para leer su propia
+// escritura (token de consistencia).
+const (
+	IndexHeader    = "X-Dispatch-Index"
+	MinIndexHeader = "X-Dispatch-Min-Index"
+)
+
+// getRequest consulta un trabajo. Hay dos caminos:
+//   - Con X-Dispatch-Min-Index: espera hasta ReadWait a aplicar ese índice. Si no
+//     llega, reenvía al líder (o responde 503 si este nodo ya es el líder). La
+//     respuesta es exacta: el trabajo tiene que existir en cuanto se aplica ese índice.
+//   - Sin cabecera: si el nodo va atrasado respecto a su commit conocido, espera a
+//     ponerse al día, con el mismo límite. Si el trabajo sigue sin aparecer, 404.
+//     Un follower puede no conocer aún el commit más reciente del líder, y en ese
+//     caso puede responder 404 aunque el trabajo exista. Solo el token lo cubre.
 func (a *API) getRequest(w http.ResponseWriter, r *http.Request) {
-	job, ok := a.node.Machine().Get(r.PathValue("id"))
+	id := r.PathValue("id")
+	if raw := r.Header.Get(MinIndexHeader); raw != "" {
+		min, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, MinIndexHeader+" debe ser un entero sin signo")
+			return
+		}
+		if err := a.waitApplied(r, min); err != nil {
+			if a.node.IsLeader() {
+				w.Header().Set("Retry-After", "1")
+				writeError(w, http.StatusServiceUnavailable, "el nodo aún no ha aplicado el índice pedido")
+				return
+			}
+			a.forward(w, r, http.MethodGet, "/api/v1/requests/"+url.PathEscape(id), nil)
+			return
+		}
+	} else if _, ok := a.node.Machine().Get(id); !ok {
+		// Si el nodo va atrasado, espera a su commit conocido. Si ya está al día,
+		// vuelve al instante. Si expira, la búsqueda siguiente responde 404.
+		a.waitApplied(r, a.node.CommitIndex())
+	}
+	job, ok := a.node.Machine().Get(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, "trabajo no encontrado")
 		return
@@ -504,4 +552,12 @@ func (a *API) fetchResult(ctx context.Context, sha string) ([]byte, error) {
 		return nil, err
 	}
 	return data, nil
+}
+
+// waitApplied espera hasta ReadWait a que el nodo aplique el índice idx. Una
+// petición cancelada por el cliente también corta la espera.
+func (a *API) waitApplied(r *http.Request, idx uint64) error {
+	ctx, cancel := context.WithTimeout(r.Context(), a.opt.ReadWait)
+	defer cancel()
+	return a.node.WaitApplied(ctx, idx)
 }

@@ -27,6 +27,8 @@ func TestLoadAPI(t *testing.T) {
 	}
 	total := envInt(t, "DISPATCH_LOAD_N", 2000)
 	conc := envInt(t, "DISPATCH_LOAD_C", 16)
+	// DISPATCH_LOAD_TOKEN=1: el GET envía X-Dispatch-Min-Index con el índice del POST.
+	useToken := os.Getenv("DISPATCH_LOAD_TOKEN") == "1"
 
 	ac := newAPICluster(t, Timing{})
 	ac.leader() // la elección tarda: no se carga hasta que hay líder
@@ -56,7 +58,20 @@ func TestLoadAPI(t *testing.T) {
 				}
 				via := ids[rng.Intn(len(ids))]
 				t0 := time.Now()
-				code, body := ac.do(via, http.MethodPost, "/api/v1/requests", validBody(fmt.Sprintf("load-%d", i)), nil)
+				var (
+					code int
+					body []byte
+					hdr  map[string]string
+				)
+				if useToken {
+					resp, b := ac.rawDo(via, http.MethodPost, "/api/v1/requests", validBody(fmt.Sprintf("load-%d", i)), nil)
+					code, body = resp.StatusCode, b
+					if idx := resp.Header.Get(IndexHeader); idx != "" {
+						hdr = map[string]string{MinIndexHeader: idx}
+					}
+				} else {
+					code, body = ac.do(via, http.MethodPost, "/api/v1/requests", validBody(fmt.Sprintf("load-%d", i)), nil)
+				}
 				d := time.Since(t0)
 				if code != http.StatusAccepted {
 					failed.Add(1)
@@ -68,7 +83,7 @@ func TestLoadAPI(t *testing.T) {
 				var cr CreateResponse
 				json.Unmarshal(body, &cr)
 				t1 := time.Now()
-				c2, _ := ac.do(via, http.MethodGet, "/api/v1/requests/"+cr.ID, "", nil)
+				c2, _ := ac.do(via, http.MethodGet, "/api/v1/requests/"+cr.ID, "", hdr)
 				g := time.Since(t1)
 				switch c2 {
 				case http.StatusOK:

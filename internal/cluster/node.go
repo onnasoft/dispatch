@@ -1,9 +1,11 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -319,9 +321,17 @@ func (n *Node) Members() ([]raft.Server, error) {
 // Devuelve ErrUnavailable si no se confirma dentro de timeout, y NotLeaderError
 // si este nodo no es el líder.
 func (n *Node) Propose(cmd fsm.Command, timeout time.Duration) (fsm.ApplyResult, error) {
+	res, _, err := n.ProposeIndex(cmd, timeout)
+	return res, err
+}
+
+// ProposeIndex es Propose y además devuelve el índice del log donde quedó el
+// comando confirmado. Es el token de consistencia: esperar a ese índice en otro
+// nodo garantiza que el comando ya está aplicado allí (WaitApplied).
+func (n *Node) ProposeIndex(cmd fsm.Command, timeout time.Duration) (fsm.ApplyResult, uint64, error) {
 	data, err := encodeCommand(cmd)
 	if err != nil {
-		return fsm.ApplyResult{}, err
+		return fsm.ApplyResult{}, 0, err
 	}
 	// raft.Apply solo limita el encolado. Sin quórum, la entrada nunca se
 	// confirma y el future bloquea, así que esperamos aquí con nuestro timeout.
@@ -335,18 +345,71 @@ func (n *Node) Propose(cmd fsm.Command, timeout time.Duration) (fsm.ApplyResult,
 	select {
 	case err := <-done:
 		if err != nil {
-			return fsm.ApplyResult{}, n.mapErr(err)
+			return fsm.ApplyResult{}, 0, n.mapErr(err)
 		}
 	case <-timer.C:
-		return fsm.ApplyResult{}, ErrUnavailable
+		return fsm.ApplyResult{}, 0, ErrUnavailable
 	}
 	n.scheduleFlush()
 	n.metrics.CommitLatency.Observe(time.Since(start).Seconds())
 	resp, ok := f.Response().(applyResponse)
 	if !ok {
-		return fsm.ApplyResult{}, fmt.Errorf("cluster: respuesta inesperada %T", f.Response())
+		return fsm.ApplyResult{}, 0, fmt.Errorf("cluster: respuesta inesperada %T", f.Response())
 	}
-	return resp.Result, resp.Err
+	return resp.Result, f.Index(), resp.Err
+}
+
+// AppliedIndex devuelve el último índice del log aplicado al estado de este nodo.
+// No es el índice de raft: raft lo avanza al entregar el lote a la FSM.
+func (n *Node) AppliedIndex() uint64 { return n.machine.Applied() }
+
+// CommitIndex devuelve el índice de commit que este nodo conoce. Un follower lo
+// aprende de los heartbeats del líder, así que puede ir por detrás.
+func (n *Node) CommitIndex() uint64 {
+	v, err := strconv.ParseUint(n.r.Stats()["commit_index"], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// WaitApplied espera hasta que el estado de este nodo refleje todo el log hasta
+// idx, o hasta que venza ctx. Es una espera acotada: nunca bloquea más allá de ctx.
+func (n *Node) WaitApplied(ctx context.Context, idx uint64) error {
+	for !n.reflects(idx) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+// reflects dice si el estado local ya contiene todo el log hasta idx. raft avanza
+// su índice aplicado al entregar el lote a la FSM, antes de que la FSM lo aplique,
+// así que ese índice por sí solo no basta. Se comprueba el log: si raft ya entregó
+// idx y entre lo aplicado por la máquina e idx no hay comandos, el estado está
+// completo. Las entradas que no son comandos (no-op, configuración) no llegan a la
+// FSM y no alteran el estado.
+func (n *Node) reflects(idx uint64) bool {
+	applied := n.machine.Applied()
+	if applied >= idx {
+		return true
+	}
+	if n.r.AppliedIndex() < idx {
+		return false
+	}
+	var lg raft.Log
+	for k := applied + 1; k <= idx; k++ {
+		if err := n.dir.Logs.GetLog(k, &lg); err != nil {
+			return false
+		}
+		if lg.Type == raft.LogCommand {
+			return false
+		}
+	}
+	return true
 }
 
 // mapErr traduce los errores de raft a los de este paquete.

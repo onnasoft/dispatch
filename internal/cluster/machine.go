@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"encoding/binary"
+	"fmt"
 	"io"
 	"sort"
 	"sync"
@@ -24,6 +26,7 @@ type Machine struct {
 	mu       sync.RWMutex
 	state    *fsm.State
 	restores atomic.Int64
+	applied  atomic.Uint64 // último índice del log aplicado al estado
 }
 
 var _ raft.FSM = (*Machine)(nil)
@@ -36,38 +39,59 @@ func NewMachine() *Machine {
 // Apply aplica una entrada del log. Las entradas que no son comandos (de
 // configuración o no-op de raft) no cambian el estado.
 func (m *Machine) Apply(l *raft.Log) interface{} {
+	// El índice aplicado avanza en todas las entradas, también en las que no son
+	// comandos, para que un índice de commit siempre sea alcanzable. Se actualiza
+	// después de aplicar: quien ve el índice ya ve el efecto de la entrada. El
+	// índice de raft no sirve para esto: avanza al entregar el lote a la FSM.
 	if l.Type != raft.LogCommand {
+		m.applied.Store(l.Index)
 		return applyResponse{}
 	}
 	cmd, err := decodeCommand(l.Data)
 	if err != nil {
+		m.applied.Store(l.Index)
 		return applyResponse{Err: err}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	res, err := m.state.Apply(cmd)
+	m.applied.Store(l.Index)
 	return applyResponse{Result: res, Err: err}
 }
+
+// Applied devuelve el índice del último log aplicado al estado de este nodo.
+func (m *Machine) Applied() uint64 { return m.applied.Load() }
 
 // Snapshot captura el estado en este instante. La codificación se hace aquí,
 // no en Persist, para que la captura sea consistente con el log.
 func (m *Machine) Snapshot() (raft.FSMSnapshot, error) {
-	b, err := m.Encode()
+	m.mu.RLock()
+	b, err := m.state.EncodeSnapshot()
+	idx := m.applied.Load()
+	m.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
-	return &machineSnapshot{data: b}, nil
+	// Formato: índice aplicado (8 bytes, big endian) || estado.
+	data := make([]byte, 8, 8+len(b))
+	binary.BigEndian.PutUint64(data, idx)
+	return &machineSnapshot{data: append(data, b...)}, nil
 }
 
 // Restore reemplaza el estado con el contenido de un snapshot.
 func (m *Machine) Restore(rc io.ReadCloser) error {
 	defer rc.Close()
+	var hdr [8]byte
+	if _, err := io.ReadFull(rc, hdr[:]); err != nil {
+		return fmt.Errorf("cluster: snapshot sin índice: %w", err)
+	}
 	st, err := fsm.Restore(rc)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	m.state = st
+	m.applied.Store(binary.BigEndian.Uint64(hdr[:]))
 	m.mu.Unlock()
 	m.restores.Add(1)
 	return nil

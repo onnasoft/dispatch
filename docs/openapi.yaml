@@ -42,6 +42,11 @@ paths:
       responses:
         "202":
           description: Trabajo persistido y confirmado.
+          headers:
+            X-Dispatch-Index:
+              description: Índice del log donde quedó confirmado el trabajo. Úsalo como X-Dispatch-Min-Index en la consulta.
+              schema:
+                type: integer
           content:
             application/json:
               schema:
@@ -85,6 +90,19 @@ paths:
       - $ref: "#/components/parameters/JobID"
     get:
       summary: Consultar el estado de un trabajo
+      description: |
+        Sin cabecera, la consulta se sirve desde el nodo que la recibe. Si ese nodo va
+        atrasado respecto a su commit conocido, espera un momento a ponerse al día antes
+        de responder 404. Para leer tu propia escritura, envía en `X-Dispatch-Min-Index`
+        el valor de `X-Dispatch-Index` que devolvió el `POST`.
+      parameters:
+        - name: X-Dispatch-Min-Index
+          in: header
+          required: false
+          description: Índice devuelto por el POST. La respuesta refleja al menos ese índice.
+          schema:
+            type: integer
+            minimum: 0
       responses:
         "200":
           description: Estado del trabajo.
@@ -92,8 +110,25 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/JobView"
+        "400":
+          description: X-Dispatch-Min-Index no es un entero sin signo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           description: Trabajo no encontrado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: Con X-Dispatch-Min-Index, el nodo no aplicó el índice a tiempo y es el líder. Reintentar tras Retry-After.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Segundos antes de reintentar.
           content:
             application/json:
               schema:
