@@ -18,6 +18,7 @@ var (
 	ErrLeaseNotExpired     = errors.New("lease aún vigente")
 	ErrRetriesExhausted    = errors.New("sin intentos restantes")
 	ErrIdempotencyConflict = errors.New("Idempotency-Key reutilizada con una petición distinta")
+	ErrQueueFull           = errors.New("cola llena: hay demasiados trabajos pendientes")
 )
 
 // IdempotencyRetention es el tiempo que una Idempotency-Key permanece reservada (D-07).
@@ -110,6 +111,11 @@ func (s *State) createJob(c CreateJob) (ApplyResult, error) {
 	}
 	if _, ok := s.jobs[c.JobID]; ok {
 		return ApplyResult{}, fmt.Errorf("%w: %s", ErrJobExists, c.JobID)
+	}
+	// El límite se aplica dentro de la FSM, no en la API: así todos los nodos
+	// aceptan o rechazan lo mismo, y dos creaciones simultáneas no lo superan.
+	if c.MaxPending > 0 && s.countStatus(StatusPending) >= c.MaxPending {
+		return ApplyResult{}, fmt.Errorf("%w: %d pendientes", ErrQueueFull, c.MaxPending)
 	}
 	s.jobs[c.JobID] = &Job{
 		ID:             c.JobID,
@@ -478,4 +484,15 @@ func (s *State) List() []Job {
 		out = append(out, cloneJob(s.jobs[id]))
 	}
 	return out
+}
+
+// countStatus cuenta los trabajos en un estado. Es O(n): se usa solo al crear.
+func (s *State) countStatus(st Status) int {
+	n := 0
+	for _, j := range s.jobs {
+		if j.Status == st {
+			n++
+		}
+	}
+	return n
 }

@@ -32,6 +32,9 @@ type APIOptions struct {
 	Peers   map[raft.ServerID]string // dirección HTTP de cada miembro, incluido este nodo
 	Timeout time.Duration            // tiempo máximo para confirmar una escritura
 	MaxBody int64                    // tamaño máximo del payload de una petición (por defecto 1 MiB)
+	// MaxPending limita los trabajos pendientes del cluster (por defecto 10 000).
+	// Al alcanzarlo, POST responde 503 con Retry-After.
+	MaxPending int
 }
 
 // API expone los endpoints de Dispatch sobre un nodo (README, sección 9).
@@ -48,6 +51,9 @@ func NewAPI(node *Node, opt APIOptions) *API {
 	}
 	if opt.MaxBody == 0 {
 		opt.MaxBody = 1 << 20
+	}
+	if opt.MaxPending == 0 {
+		opt.MaxPending = 10_000
 	}
 	return &API{node: node, opt: opt, client: &http.Client{Timeout: opt.Timeout}}
 }
@@ -146,6 +152,7 @@ func (a *API) createRequest(w http.ResponseWriter, r *http.Request) {
 		At:          now,
 		MaxAttempts: p.MaxAttempts,
 		Request:     fsm.PayloadRef{SHA256: p.SHA256, Size: p.Size},
+		MaxPending:  a.opt.MaxPending,
 	}
 	if key != "" {
 		cmd.IdempotencyKey = key
@@ -165,6 +172,9 @@ func (a *API) createRequest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "sin quórum o sin líder")
 	case errors.Is(err, fsm.ErrIdempotencyConflict):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, fsm.ErrQueueFull):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, "cola llena, reintenta más tarde")
 	case errors.Is(err, fsm.ErrInvalidCommand):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:

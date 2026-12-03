@@ -25,6 +25,11 @@ type apiCluster struct {
 
 func newAPICluster(t *testing.T, timing Timing) *apiCluster {
 	t.Helper()
+	return newAPIClusterWith(t, timing, 0)
+}
+
+func newAPIClusterWith(t *testing.T, timing Timing, maxPending int) *apiCluster {
+	t.Helper()
 	h := newHarness(t, 3, nil)
 	h.timing = timing
 	h.bootstrap()
@@ -40,7 +45,7 @@ func newAPICluster(t *testing.T, timing Timing) *apiCluster {
 		ac.peers[id] = srv.Listener.Addr().String()
 	}
 	for _, id := range h.ids {
-		ac.apis[id] = NewAPI(h.nodes[id], APIOptions{Self: id, Peers: ac.peers, Timeout: 3 * time.Second})
+		ac.apis[id] = NewAPI(h.nodes[id], APIOptions{Self: id, Peers: ac.peers, Timeout: 3 * time.Second, MaxPending: maxPending})
 		ac.srvs[id].Config.Handler = ac.apis[id].Handler()
 		ac.srvs[id].Start()
 	}
@@ -247,4 +252,36 @@ func TestNoQuorumReturns503AndOrphanBlobIsCollected(t *testing.T) {
 	ac.eventually(5*time.Second, "GC del blob huérfano", func() bool {
 		return !ln.Blobs().Has(p.SHA256)
 	})
+}
+
+func TestQueueLimitReturns503WithRetryAfter(t *testing.T) {
+	ac := newAPIClusterWith(t, Timing{}, 2)
+	lid, _ := ac.leader()
+
+	ac.create(lid, validBody("q1"), nil)
+	_, keep := ac.create(lid, validBody("q2"), map[string]string{"Idempotency-Key": "clave-q2"})
+
+	req, _ := http.NewRequest(http.MethodPost, "http://"+ac.peers[lid]+"/api/v1/requests", strings.NewReader(validBody("q3")))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("cola llena: código %d, Retry-After %q; se esperaba 503 con Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+
+	// Una replay de Idempotency-Key no crea nada, así que no necesita plaza.
+	code, id := ac.create(lid, validBody("q2"), map[string]string{"Idempotency-Key": "clave-q2"})
+	if code != http.StatusOK || id != keep {
+		t.Fatalf("replay con cola llena = %d %s; se esperaba 200 con %s", code, id, keep)
+	}
+
+	// Cancelar un pendiente libera plaza.
+	if code, _ := ac.do(lid, http.MethodPost, "/api/v1/requests/"+keep+"/cancel", "", nil); code != http.StatusAccepted {
+		t.Fatalf("cancelar = %d", code)
+	}
+	if code, _ := ac.create(lid, validBody("q4"), nil); code != http.StatusAccepted {
+		t.Fatalf("tras cancelar, la cola debe admitir otro trabajo: %d", code)
+	}
 }

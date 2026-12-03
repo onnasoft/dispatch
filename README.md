@@ -4,7 +4,7 @@
 
 Atlas Dispatch es un componente de OnnaSoft Atlas. Recibe solicitudes HTTP, las acepta solo después de haberlas persistido de forma replicada, responde `202 Accepted` y las ejecuta en segundo plano mediante workers que reutilizan conexiones HTTP. El estado de cada trabajo se mantiene en un cluster de tres nodos que usa consenso Raft, sin bases de datos ni brokers externos.
 
-> **Estado del proyecto:** en desarrollo. Cerradas: Fase 0 (decisiones) y Fase 1 (modelo de trabajos y máquina de estados, con tests). Implementadas con puntos abiertos: Fase 2 (almacenamiento; benchmark de motores pendiente de corrección), Fase 3 (cluster Raft de tres nodos), Fase 4 (integración de trabajos) y Fase 5 (ejecución HTTP con validación SSRF; sin límite de cola ni fetch de blobs entre nodos). La fase 6 es diseño pendiente. Ninguna funcionalidad descrita como futura debe darse por implementada.
+> **Estado del proyecto:** en desarrollo. Cerradas: Fase 0 (decisiones) y Fase 1 (modelo de trabajos y máquina de estados, con tests). Implementadas con puntos abiertos: Fase 2 (almacenamiento; benchmark de motores pendiente de corrección), Fase 3 (cluster Raft de tres nodos), Fase 4 (integración de trabajos) y Fase 5 (ejecución HTTP con validación SSRF; sin fetch de blobs entre nodos). La fase 6 es diseño pendiente. Ninguna funcionalidad descrita como futura debe darse por implementada.
 
 ---
 
@@ -398,7 +398,7 @@ Dispatch no gestiona usuarios, pero debe proteger su propia superficie de ejecuc
 
 - Tamaño máximo de petición y de respuesta.
 - Tiempo máximo de ejecución por intento.
-- Límite de trabajos pendientes para evitar agotamiento de recursos.
+- Límite de trabajos pendientes para evitar agotamiento de recursos. Implementado: `CreateJob` lleva el límite y la FSM lo aplica en todos los nodos por igual. Al alcanzarlo, `POST /api/v1/requests` responde `503` con `Retry-After: 1`. Una replay de `Idempotency-Key` sigue devolviendo el trabajo existente. El blob de una petición rechazada queda huérfano y lo recoge el GC tras la gracia. Por defecto, 10 000 (`-max-pending`).
 
 ### Datos sensibles
 
@@ -642,7 +642,7 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 - [x] Worker pool con límites globales y por host por nodo. `Slots` limita las ejecuciones simultáneas del nodo (D-09). `execution.HostGate` limita las del mismo hostname y se consulta antes de reclamar, así que un host saturado no retiene plazas globales ni bloquea a los demás. Cubierto por `TestHostGateLimitsPerHostWithoutBlockingOthers` y `TestAdmitterDefersJobsWithoutBlockingOthers`.
 - [x] `http.Transport` compartido con la configuración de la sección 10: límites por host, conexiones idle, `TLSHandshakeTimeout`, `ResponseHeaderTimeout`, `IdleConnTimeout` y keep-alive. Sin proxy del entorno, para que cada conexión pase por la validación.
-- [x] Validación SSRF en `Control` del `net.Dialer` y en cada redirección (D-11). Se valida la IP efectiva de cada conexión. Bloquea loopback, privadas, CGNAT, link-local (metadata cloud), multicast, reservadas y NAT64 hacia IPv4 privada. Cubierto por `TestPolicyBlocksNonPublicAddresses`, `TestRedirectsAreFollowedAndRevalidated` y `TestPrivateDestinationIsBlockedWithoutConnecting` (también con `localhost`).
+- [x] Validación SSRF en `Control` del `net.Dialer` y en cada redirección (D-11). Contra el cambio de DNS (*DNS rebinding*), la IP se valida en el momento de conectar, no antes: un servidor DNS de prueba responde primero una IP inalcanzable y después `127.0.0.1`; el segundo intento se bloquea y el servidor interno no recibe nada. Una respuesta con varias IP también valida cada una. Un mutante que quita la validación hace fallar estas pruebas. Se valida la IP efectiva de cada conexión. Bloquea loopback, privadas, CGNAT, link-local (metadata cloud), multicast, reservadas y NAT64 hacia IPv4 privada. Cubierto por `TestPolicyBlocksNonPublicAddresses`, `TestRedirectsAreFollowedAndRevalidated`, `TestPrivateDestinationIsBlockedWithoutConnecting` (también con `localhost`), `TestDNSRebindingIsBlockedAtConnectTime` y `TestEveryResolvedAddressIsChecked`.
 - [x] Límites de tamaño de respuesta (1 MiB por defecto; se lee un byte más para detectar el exceso) y de tiempo por intento (30 s por defecto). Cubierto por `TestOversizedResponseIsBoundedAndFails` y `TestAttemptTimeoutIsRecoverableForIdempotentMethods`.
 - [x] Clasificación de errores y reintentos con backoff exponencial y jitter (D-08). Ver la tabla de la sección 10. Cubierto por `TestStatusClassification` y `TestTransportErrorRetriesOnlyIdempotentMethods`.
 - [x] Guardado de resultados como payloads. El cuerpo de un 2xx se guarda como resultado. El de un fallo definitivo con respuesta del destino (p. ej. un 404) también.
@@ -656,13 +656,11 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 **Límites reconocidos:**
 
-- **No hay límite de trabajos pendientes** (sección 11). El límite de ejecución sí existe; el de cola no.
-- **La validación DNS se prueba solo parcialmente.** Se comprueba que cada conexión pasa por `Control` y que un hostname que resuelve a loopback se bloquea. El caso de un DNS que cambia entre validación y conexión no se reproduce en pruebas sin un resolvedor controlado; la garantía viene de que la validación ocurre en cada conexión, no antes.
 - **El blob de la petición debe estar en el nodo que ejecuta.** Si no está (p. ej. el líder nuevo estuvo caído al replicarlo), el trabajo se reintenta hasta agotar intentos. El fetch de blobs desde peers no existe todavía.
 - **Los resultados se guardan solo en el nodo que ejecutó.** `GET .../result` en otro nodo responde `503`.
 - **Las cabeceras del usuario, incluida `Authorization`, se guardan en el blob sin cifrar.** El cifrado en reposo sigue pendiente (sección 11). No hay logs de ejecución que las copien.
 
-**Criterio:** ninguna petición llega a loopback, redes privadas ni metadata cloud, incluidas las que llegan por redirección. Un `POST` con timeout no se reintenta salvo `retry_unsafe`. Un servidor que responde sin parar no agota la memoria: la lectura se corta en 1 MiB. Pruebas: `internal/execution`, más `TestEndToEndHTTPJobs` con un nodo Raft real.
+**Criterio:** ninguna petición llega a loopback, redes privadas ni metadata cloud, incluidas las que llegan por redirección. Un `POST` con timeout no se reintenta salvo `retry_unsafe` (`TestPostTimeoutIsNotRetriedWithoutRetryUnsafe`). Un servidor que responde sin parar no agota la memoria: la lectura se corta en 1 MiB. Pruebas: `internal/execution`, más `TestEndToEndHTTPJobs` con un nodo Raft real.
 
 ### Fase 6 — Operación del cluster
 

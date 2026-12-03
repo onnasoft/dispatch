@@ -789,3 +789,53 @@ func sha(t *testing.T, s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
 }
+
+func TestQueueLimitRejectsWithoutChangingState(t *testing.T) {
+	s := NewState()
+	create := func(id string) error {
+		_, err := s.Apply(CreateJob{JobID: id, At: t0, MaxAttempts: 3, Request: PayloadRef{SHA256: sha(t, id), Size: 1}, MaxPending: 2})
+		return err
+	}
+	if err := create("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := create("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := create("c"); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("tercer trabajo con límite 2: %v; se esperaba ErrQueueFull", err)
+	}
+	if s.Len() != 2 {
+		t.Fatalf("un rechazo cambió el estado: %d trabajos", s.Len())
+	}
+}
+
+func TestQueueLimitCountsOnlyPendingJobs(t *testing.T) {
+	s := NewState()
+	create := func(id string) error {
+		_, err := s.Apply(CreateJob{JobID: id, At: t0, MaxAttempts: 3, Request: PayloadRef{SHA256: sha(t, id), Size: 1}, MaxPending: 2})
+		return err
+	}
+	create("a")
+	create("b")
+	claim(t, s, "a", "w1", t0) // ya no está pendiente: libera plaza
+	if err := create("c"); err != nil {
+		t.Fatalf("con un trabajo en proceso debe caber otro: %v", err)
+	}
+}
+
+func TestQueueLimitDoesNotBlockIdempotentReplay(t *testing.T) {
+	s := NewState()
+	fp := sha(t, "pedido")
+	create := func(id, key string) (ApplyResult, error) {
+		return s.Apply(CreateJob{JobID: id, At: t0, MaxAttempts: 3, IdempotencyKey: key, Fingerprint: fp, Request: PayloadRef{SHA256: sha(t, id), Size: 1}, MaxPending: 1})
+	}
+	first, err := create("a", "k1")
+	if err != nil || !first.Created {
+		t.Fatalf("primera creación: %+v, %v", first, err)
+	}
+	replay, err := create("b", "k1")
+	if err != nil || replay.Created || replay.JobID != "a" {
+		t.Fatalf("replay con la cola llena debe devolver el existente: %+v, %v", replay, err)
+	}
+}

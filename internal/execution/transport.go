@@ -17,6 +17,9 @@ type TransportOptions struct {
 	TLSHandshakeTimeout   time.Duration
 	ResponseHeaderTimeout time.Duration // espera máxima por las cabeceras de respuesta
 	Policy                Policy        // validación SSRF de cada conexión
+	// Resolver resuelve los nombres de host. Nil usa el del sistema. Las pruebas
+	// lo apuntan a un servidor DNS controlado para simular el cambio de DNS.
+	Resolver *net.Resolver
 }
 
 func (o TransportOptions) withDefaults() TransportOptions {
@@ -52,6 +55,7 @@ func newTransport(o TransportOptions) *http.Transport {
 		Timeout:   o.DialTimeout,
 		KeepAlive: 30 * time.Second,
 		Control:   o.Policy.Control,
+		Resolver:  o.Resolver,
 	}
 	return &http.Transport{
 		Proxy:                 nil,

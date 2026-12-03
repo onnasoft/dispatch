@@ -34,6 +34,7 @@ func main() {
 		hostSlots = flag.Int("host-slots", 2, "ejecuciones simultáneas por host de destino")
 		attempt   = flag.Duration("attempt-timeout", 30*time.Second, "tiempo máximo por intento HTTP")
 		maxResp   = flag.Int64("max-response", 1<<20, "tamaño máximo de la respuesta HTTP en bytes")
+		maxPend   = flag.Int("max-pending", 10000, "trabajos pendientes máximos del cluster; al llegar, POST responde 503")
 	)
 	flag.Parse()
 	if *id == "" || *dataDir == "" || *raftAddr == "" || *httpAddr == "" || *peersArg == "" {
@@ -81,7 +82,7 @@ func main() {
 		Admit:   execution.NewHostGate(node.Blobs(), *hostSlots),
 	})
 
-	api := cluster.NewAPI(node, cluster.APIOptions{Self: raft.ServerID(*id), Peers: httpPeers, Timeout: *timeout})
+	api := cluster.NewAPI(node, cluster.APIOptions{Self: raft.ServerID(*id), Peers: httpPeers, Timeout: *timeout, MaxPending: *maxPend})
 	srv := &http.Server{Addr: *httpAddr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

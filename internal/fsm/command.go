@@ -20,6 +20,10 @@ type CreateJob struct {
 	IdempotencyKey string // opcional (D-07)
 	Fingerprint    string // obligatorio si hay IdempotencyKey
 	Request        PayloadRef
+	// MaxPending limita los trabajos pendientes. Si ya hay tantos, se rechaza
+	// con ErrQueueFull. Cero significa sin límite. Una replay de Idempotency-Key
+	// no cuenta: devuelve el trabajo existente aunque la cola esté llena.
+	MaxPending int
 }
 
 // ClaimJob concede el lease de un trabajo pendiente y disponible.
