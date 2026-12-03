@@ -4,7 +4,7 @@
 
 Atlas Dispatch es un componente de OnnaSoft Atlas. Recibe solicitudes HTTP, las acepta solo después de haberlas persistido de forma replicada, responde `202 Accepted` y las ejecuta en segundo plano mediante workers que reutilizan conexiones HTTP. El estado de cada trabajo se mantiene en un cluster de tres nodos que usa consenso Raft, sin bases de datos ni brokers externos.
 
-> **Estado del proyecto:** en desarrollo. Completadas: Fase 0 (decisiones) y Fase 1 (modelo de trabajos y máquina de estados, con tests). El resto es diseño pendiente de implementación. Ninguna funcionalidad descrita como futura debe darse por implementada.
+> **Estado del proyecto:** en desarrollo. Cerradas: Fase 0 (decisiones) y Fase 1 (modelo de trabajos y máquina de estados, con tests). Implementadas con puntos abiertos: Fase 2 (almacenamiento; benchmark de motores pendiente de corrección), Fase 3 (cluster Raft de tres nodos) y Fase 4 (integración de trabajos; sin ejecución HTTP real, que es la Fase 5). Las fases 5 y 6 son diseño pendiente. Ninguna funcionalidad descrita como futura debe darse por implementada.
 
 ---
 
@@ -460,16 +460,34 @@ Estructurados. Cada línea incluye el ID del trabajo, el número de intento, la 
 .
 ├── README.md
 ├── go.mod
-├── main.go                 # punto de entrada (pendiente)
+├── main.go                  # "Hello, World" del scaffold inicial; sin uso. El binario real es cmd/dispatchd
+├── cmd/
+│   └── dispatchd/
+│       └── main.go          # proceso de un nodo: flags, transporte raft TCP, API HTTP
+├── bench/
+│   └── storage/             # módulo Go separado: evaluación de bbolt frente a Pebble (Fase 2)
 └── internal/
-    └── fsm/
-        ├── types.go        # Job, Lease, Attempt, PayloadRef, Status
-        ├── command.go      # comandos de la FSM
-        ├── fsm.go          # State y Apply
-        └── fsm_test.go     # tests de transiciones, carreras y determinismo
+    ├── fsm/                 # Fase 1 y 2
+    │   ├── types.go         # Job, Lease, Attempt, PayloadRef, Status, Outcome
+    │   ├── command.go       # comandos de la FSM (incluido PurgeKeys)
+    │   ├── fsm.go           # State, Apply, CheckInvariants
+    │   └── snapshot.go      # codificación determinista del estado
+    ├── storage/             # Fase 2
+    │   ├── storage.go       # Dir: logs, snapshots y blobs de un nodo
+    │   ├── logs.go          # raft.LogStore y StableStore sobre bbolt, con CRC32C por registro
+    │   └── blobs.go         # payloads direccionados por SHA-256, escritura atómica con fsync
+    ├── requests/            # Fase 4: validación y canonicalización de peticiones
+    │   └── spec.go          # Parse, huella canónica, Idempotency-Key, UUIDv7
+    └── cluster/             # Fases 3 y 4
+        ├── machine.go       # adaptador raft.FSM sobre fsm.State
+        ├── codec.go         # codificación de comandos en el log
+        ├── node.go          # Open, Propose, mantenimiento (leases, purga, GC), Close
+        ├── worker.go        # reclamo, renovación de leases y registro del resultado
+        ├── backoff.go       # backoff exponencial con full jitter
+        └── http.go          # API /api/v1/requests y endpoints internos de blobs
 ```
 
-Los paquetes de Raft, almacenamiento, API, workers y métricas se añadirán en las fases siguientes.
+Los tests están junto al código que prueban (`*_test.go`). Las pruebas de procesos (`process_test.go`) compilan `cmd/dispatchd` y lanzan tres procesos reales.
 
 ## 15. Roadmap detallado
 
@@ -498,7 +516,7 @@ Cada fase tiene criterios de aceptación. Una fase no se da por cerrada hasta cu
 
 **Criterio cumplido:** `go test -race ./...` pasa; cada comando rechazado deja el estado intacto; las invariantes se mantienen en todas las secuencias de prueba; dos réplicas que aplican el mismo log quedan idénticas.
 
-**Pendiente de esta fase:** la purga de claves de idempotencia tras 24 h se implementa en la Fase 4, porque requiere un comando propio. La FSM todavía no sabe serializarse: eso es la Fase 2.
+**Resuelto después de esta fase:** la purga de claves de idempotencia tras 24 h se implementó en la Fase 4 con el comando `PurgeKeys`. La serialización de la FSM se implementó en la Fase 2.
 
 ### Fase 2 — Almacenamiento local, snapshots y recuperación
 
@@ -508,7 +526,7 @@ Cada fase tiene criterios de aceptación. Una fase no se da por cerrada hasta cu
 - [x] Adaptar `Snapshot` y `Restore` a la interfaz `raft.FSM`. `cluster.Machine` implementa `Apply(*raft.Log)`, `Snapshot` y `Restore` sobre el estado de la FSM.
 - [x] Persistir términos y votos. Van por el `StableStore` de bbolt y se comprueba que sobreviven a reabrir.
 - [x] Detectar corrupción: CRC32C por registro del log (`Logs.GetLog` devuelve `ErrCorruptLog`), CRC64 por snapshot (verificado por el `FileSnapshotStore` de raft, con prueba de corrupción) y comprobación de invariantes al decodificar.
-- [x] Compactación del log: `DeleteRange` probado. El disparo automático tras cada snapshot lo hará raft en la Fase 3.
+- [x] Compactación del log: `DeleteRange` probado. El disparo automático lo gestiona raft (`SnapshotThreshold`, `TrailingLogs`), con una prueba en `cluster_test.go`.
 
 #### Resultados de la evaluación de backends
 
