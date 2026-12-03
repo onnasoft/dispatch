@@ -35,6 +35,7 @@ func main() {
 		attempt   = flag.Duration("attempt-timeout", 30*time.Second, "tiempo máximo por intento HTTP")
 		maxResp   = flag.Int64("max-response", 1<<20, "tamaño máximo de la respuesta HTTP en bytes")
 		maxPend   = flag.Int("max-pending", 10000, "trabajos pendientes máximos del cluster; al llegar, POST responde 503")
+		drain     = flag.Duration("drain", 10*time.Second, "tiempo que el apagado espera a los trabajos en curso")
 	)
 	flag.Parse()
 	if *id == "" || *dataDir == "" || *raftAddr == "" || *httpAddr == "" || *peersArg == "" {
@@ -55,6 +56,7 @@ func main() {
 		ID:        raft.ServerID(*id),
 		DataDir:   *dataDir,
 		Transport: trans,
+		Timing:    cluster.Timing{Drain: *drain},
 		Tune: func(cfg *raft.Config) {
 			cfg.HeartbeatTimeout = *heartbeat
 			cfg.ElectionTimeout = *heartbeat
@@ -72,9 +74,13 @@ func main() {
 		}
 	}
 
+	fetchClient := &http.Client{Timeout: *timeout}
 	exec := execution.NewExecutor(node.Blobs(), execution.ExecutorOptions{
 		AttemptTimeout: *attempt,
 		MaxResponse:    *maxResp,
+		Fetch: func(ctx context.Context, sha string) ([]byte, error) {
+			return cluster.FetchBlob(ctx, fetchClient, httpPeers, raft.ServerID(*id), sha)
+		},
 	})
 	node.StartWorker(exec, cluster.WorkerOptions{
 		Slots:   *slots,

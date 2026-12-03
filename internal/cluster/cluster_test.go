@@ -470,6 +470,11 @@ func TestNotLeaderErrorReportsLeader(t *testing.T) {
 	h.bootstrap()
 	lid, _ := h.leader()
 	f := h.otherThan(lid)
+	// El follower aprende quién es el líder con el siguiente heartbeat. Hasta
+	// entonces, NotLeaderError lleva un líder vacío, que también es válido.
+	h.eventually(2*time.Second, "el follower conoce al líder", func() bool {
+		return h.nodes[f].Leader() == h.addr[lid]
+	})
 	_, err := h.nodes[f].Propose(createCmd("x"), time.Second)
 	var nl *NotLeaderError
 	if !errors.As(err, &nl) {

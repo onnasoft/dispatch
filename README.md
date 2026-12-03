@@ -406,10 +406,17 @@ Dispatch no gestiona usuarios, pero debe proteger su propia superficie de ejecuc
 - Redacción de secretos en logs y en la respuesta de consulta de metadatos.
 - Las métricas no usan cuerpos HTTP ni URLs completas como etiquetas.
 
+### Sin autenticación (decisión temporal)
+
+El servicio no es público y, por ahora, la API de clientes y los endpoints internos (`/internal/*`) **no tienen autenticación**. Cualquiera que llegue al puerto HTTP puede crear trabajos, subir blobs o leer el estado. Por eso:
+
+- El puerto HTTP debe quedar en una red privada, nunca expuesto a Internet.
+- La autenticación de clientes y de nodos (TLS mutuo o token) queda para más adelante. No es un olvido: es una decisión consciente del responsable del proyecto.
+
 ### Cluster
 
-- TLS entre nodos y autenticación mutua. Fase 6.
-- Autorización de operaciones internas. Fase 6.
+- TLS entre nodos y autenticación mutua. Pendiente, junto con la autenticación de clientes.
+- Autorización de operaciones internas. Pendiente, junto con la autenticación de clientes.
 - Identificadores estables de nodos.
 - Procedimiento seguro de recuperación: no se puede promover un nodo aislado a líder sin un procedimiento de reconfiguración.
 - Cifrado de payloads en reposo. Pendiente de decisión.
@@ -656,8 +663,9 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 **Límites reconocidos:**
 
-- **El blob de la petición debe estar en el nodo que ejecuta.** Si no está (p. ej. el líder nuevo estuvo caído al replicarlo), el trabajo se reintenta hasta agotar intentos. El fetch de blobs desde peers no existe todavía.
-- **Los resultados se guardan solo en el nodo que ejecutó.** `GET .../result` en otro nodo responde `503`.
+- **Blobs de petición ausentes.** Si el nodo que ejecuta no tiene el payload (p. ej. estaba caído al replicarlo), lo pide a los peers con `FetchBlob`, verifica el checksum y lo guarda. Si ningún peer lo tiene, el intento es recuperable. Cubierto por `TestLeaderWithoutRequestBlobFetchesFromPeer`.
+- **Resultados desde cualquier nodo (decisión D-b: fetch bajo demanda).** `GET .../result` en un nodo que no tiene el resultado lo pide a los peers, lo verifica y lo guarda. El resultado no se replica a una mayoría. Si ningún peer lo tiene (p. ej. el nodo que lo guardó está caído), responde `503`. Cubierto por `TestResultIsFetchedFromNodeThatHoldsIt`.
+- **Failover con ejecución HTTP real.** `TestFailoverWithRealHTTPExecution` levanta tres nodos con transporte en memoria, hace caer al líder (con `Abort`, una caída abrupta) mientras la petición está en curso y comprueba que un superviviente completa el trabajo tras la expiración del lease, con generación nueva y dos intentos en el historial. El destino recibe dos peticiones (at-least-once, D-08). Una prueba mutante que quita la expiración de leases hace fallar esta prueba. No cubre caídas en otros puntos del ciclo ni particiones.
 - **Las cabeceras del usuario, incluida `Authorization`, se guardan en el blob sin cifrar.** El cifrado en reposo sigue pendiente (sección 11). No hay logs de ejecución que las copien.
 
 **Criterio:** ninguna petición llega a loopback, redes privadas ni metadata cloud, incluidas las que llegan por redirección. Un `POST` con timeout no se reintenta salvo `retry_unsafe` (`TestPostTimeoutIsNotRetriedWithoutRetryUnsafe`). Un servidor que responde sin parar no agota la memoria: la lectura se corta en 1 MiB. Pruebas: `internal/execution`, más `TestEndToEndHTTPJobs` con un nodo Raft real.
@@ -666,7 +674,7 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 - [ ] Métricas Prometheus de la sección 13.
 - [ ] Logs estructurados con ID, intento, generación y nodo.
-- [ ] Apagado ordenado: dejar de reclamar trabajos, completar o liberar los en curso.
+- [x] Apagado ordenado. `Close` deja de reclamar, espera hasta `-drain` (10 s por defecto) a los trabajos en curso, que siguen renovando su lease y pueden completarse, y después para raft. Los que no terminan a tiempo se abandonan sin reportar: su lease vence y otro nodo los reintenta. Esto es un límite: la recuperación tarda lo que dure el lease (30 s por defecto), no es inmediata. Cubierto por `TestCloseDrainsInFlightJob` y `TestCloseAbandonsJobsAfterDrainTimeout`. `Abort` es la caída abrupta, que usan las pruebas de failover.
 - [ ] Alta y baja de nodos mediante reconfiguración de Raft.
 - [ ] TLS entre nodos y autenticación mutua.
 - [ ] Procedimientos de backup y restauración del estado.

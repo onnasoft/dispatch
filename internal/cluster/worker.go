@@ -65,7 +65,12 @@ type Worker struct {
 	sem     chan struct{}
 	stopped chan struct{}
 	once    sync.Once
-	runs    sync.WaitGroup // ejecuciones en curso; solo el bucle hace Add
+	runs    sync.WaitGroup // ejecuciones en curso
+
+	// mu protege draining. Con él, fill no reclama mientras Drain cierra el paso,
+	// así que runs.Add nunca se mezcla con runs.Wait.
+	mu       sync.Mutex
+	draining bool
 }
 
 // StartWorker arranca un worker sobre el nodo. Los valores cero usan defaults.
@@ -108,6 +113,26 @@ func (w *Worker) Stop() {
 	<-w.stopped
 }
 
+// Drain es el apagado ordenado. Deja de reclamar, espera hasta grace a las
+// ejecuciones en curso (que siguen renovando su lease y pueden completarse) y,
+// si no terminan, las abandona como Stop.
+func (w *Worker) Drain(grace time.Duration) {
+	w.mu.Lock()
+	w.draining = true
+	w.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		w.runs.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(grace):
+	}
+	w.Stop()
+}
+
 func (w *Worker) loop() {
 	defer close(w.stopped)
 	defer w.runs.Wait()
@@ -125,6 +150,11 @@ func (w *Worker) loop() {
 
 // fill reclama trabajos mientras haya huecos libres y el nodo sea el líder.
 func (w *Worker) fill() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.draining {
+		return
+	}
 	for w.ctx.Err() == nil && w.node.IsLeader() {
 		select {
 		case w.sem <- struct{}{}:

@@ -21,6 +21,9 @@ type ExecutorOptions struct {
 	AttemptTimeout time.Duration // tiempo máximo por intento (por defecto 30 s)
 	MaxResponse    int64         // tamaño máximo de la respuesta (por defecto 1 MiB)
 	MaxRedirects   int           // redirecciones seguidas (por defecto 5)
+	// Fetch pide un blob que no está en este nodo, por ejemplo a los peers. Si es
+	// nil, un blob ausente es un error recuperable.
+	Fetch func(ctx context.Context, sha string) ([]byte, error)
 }
 
 func (o ExecutorOptions) withDefaults() ExecutorOptions {
@@ -73,7 +76,13 @@ func NewExecutor(blobs *storage.Blobs, opt ExecutorOptions) *Executor {
 //   - Destino no permitido o respuesta demasiado grande: fallo definitivo.
 //   - Error de Dispatch (blob ausente o corrupto): recuperable, sin consumir resultado.
 func (e *Executor) Execute(ctx context.Context, job fsm.Job) cluster.Result {
-	blob, err := e.blobs.Get(job.Request.SHA256)
+	sha := job.Request.SHA256
+	blob, err := e.blobs.Get(sha)
+	if errors.Is(err, storage.ErrBlobNotFound) && e.opt.Fetch != nil {
+		if data, ferr := e.opt.Fetch(ctx, sha); ferr == nil && e.blobs.PutVerified(sha, data) == nil {
+			blob, err = data, nil
+		}
+	}
 	if err != nil {
 		return cluster.Result{Err: "payload de petición no disponible en este nodo", Retryable: true}
 	}

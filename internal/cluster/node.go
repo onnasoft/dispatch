@@ -42,6 +42,7 @@ type Timing struct {
 	Grace       time.Duration // periodo de gracia antes de borrar un blob sin referencia
 	BackoffBase time.Duration // primer retardo de RetryJob y ExpireLease
 	BackoffMax  time.Duration // tope del retardo
+	Drain       time.Duration // tiempo que Close espera a los trabajos en curso
 }
 
 // DefaultTiming devuelve los valores de producción (README, secciones 7 y 8).
@@ -53,6 +54,7 @@ func DefaultTiming() Timing {
 		Grace:       time.Hour,
 		BackoffBase: time.Second,
 		BackoffMax:  time.Minute,
+		Drain:       10 * time.Second,
 	}
 }
 
@@ -75,6 +77,9 @@ func (t Timing) withDefaults() Timing {
 	}
 	if t.BackoffMax == 0 {
 		t.BackoffMax = d.BackoffMax
+	}
+	if t.Drain == 0 {
+		t.Drain = d.Drain
 	}
 	return t
 }
@@ -108,6 +113,9 @@ type Node struct {
 
 	mu      sync.Mutex
 	workers []*Worker
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Open arranca un nodo sobre su directorio de datos. Si el directorio ya tiene
@@ -311,18 +319,49 @@ func (n *Node) addWorker(w *Worker) {
 	n.workers = append(n.workers, w)
 }
 
-// Close para los workers, los procesos de fondo y raft, y cierra el almacenamiento.
+// Close es el apagado ordenado. Deja de reclamar trabajos, espera hasta
+// Timing.Drain a que terminen los que están en curso, y después para raft y
+// cierra el almacenamiento. Los trabajos que no terminan a tiempo se abandonan:
+// su lease vence y otro nodo los reintenta.
 func (n *Node) Close() error {
-	n.mu.Lock()
-	for _, w := range n.workers {
+	var wg sync.WaitGroup
+	for _, w := range n.snapshotWorkers() {
+		wg.Add(1)
+		go func(w *Worker) {
+			defer wg.Done()
+			w.Drain(n.timing.Drain)
+		}(w)
+	}
+	wg.Wait()
+	return n.shutdown()
+}
+
+// Abort simula una caída: para los workers sin esperar y sin reportar nada,
+// y después para raft. Es lo que ocurre con un SIGKILL.
+func (n *Node) Abort() error {
+	for _, w := range n.snapshotWorkers() {
 		w.Stop()
 	}
-	n.mu.Unlock()
+	return n.shutdown()
+}
 
-	close(n.done)
-	n.wg.Wait()
-	if err := n.r.Shutdown().Error(); err != nil {
-		return err
-	}
-	return n.dir.Close()
+func (n *Node) snapshotWorkers() []*Worker {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]*Worker(nil), n.workers...)
+}
+
+// shutdown para los procesos de fondo y raft, y cierra el almacenamiento. Es
+// idempotente: una segunda llamada devuelve el mismo resultado.
+func (n *Node) shutdown() error {
+	n.closeOnce.Do(func() {
+		close(n.done)
+		n.wg.Wait()
+		if err := n.r.Shutdown().Error(); err != nil {
+			n.closeErr = err
+			return
+		}
+		n.closeErr = n.dir.Close()
+	})
+	return n.closeErr
 }

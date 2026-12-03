@@ -67,6 +67,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/requests/{id}/cancel", a.cancelRequest)
 	// Solo para los peers: replicación de blobs entre nodos.
 	mux.HandleFunc("PUT /internal/blobs/{sha}", a.receiveBlob)
+	mux.HandleFunc("GET /internal/blobs/{sha}", a.serveBlob)
 	mux.HandleFunc("GET /internal/status", a.status)
 	return mux
 }
@@ -319,8 +320,13 @@ func (a *API) getResult(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := a.node.Blobs().Get(job.Result.SHA256)
 	if errors.Is(err, storage.ErrBlobNotFound) {
-		writeError(w, http.StatusServiceUnavailable, "resultado no disponible en este nodo")
-		return
+		// El resultado lo guardó el nodo que ejecutó. Se pide a los peers y se
+		// guarda localmente, para que la siguiente lectura no salga del nodo.
+		data, err = a.fetchResult(r.Context(), job.Result.SHA256)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "resultado no disponible en este nodo ni en los peers")
+			return
+		}
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -393,4 +399,36 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+// serveBlob devuelve un blob de este nodo, para que otro nodo lo pida.
+func (a *API) serveBlob(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("sha")
+	if !storage.ValidSHA(sha) {
+		writeError(w, http.StatusBadRequest, "SHA-256 inválido")
+		return
+	}
+	data, err := a.node.Blobs().Get(sha)
+	if errors.Is(err, storage.ErrBlobNotFound) {
+		writeError(w, http.StatusNotFound, "blob no encontrado")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Write(data)
+}
+
+// fetchResult pide un resultado a los peers y lo guarda localmente si llega.
+func (a *API) fetchResult(ctx context.Context, sha string) ([]byte, error) {
+	data, err := FetchBlob(ctx, a.client, a.opt.Peers, a.opt.Self, sha)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.node.Blobs().PutVerified(sha, data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
