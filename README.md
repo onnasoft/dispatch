@@ -406,20 +406,62 @@ Dispatch no gestiona usuarios, pero debe proteger su propia superficie de ejecuc
 - Redacción de secretos en logs y en la respuesta de consulta de metadatos.
 - Las métricas no usan cuerpos HTTP ni URLs completas como etiquetas.
 
-### Sin autenticación (decisión temporal)
+### Cifrado en tránsito (siempre)
 
-El servicio no es público y, por ahora, la API de clientes y los endpoints internos (`/internal/*`) **no tienen autenticación**. Cualquiera que llegue al puerto HTTP puede crear trabajos, subir blobs o leer el estado. Por eso:
+No hay modo en claro. `dispatchd` no arranca sin certificados.
 
-- El puerto HTTP debe quedar en una red privada, nunca expuesto a Internet.
-- La autenticación de clientes y de nodos (TLS mutuo o token) queda para más adelante. No es un olvido: es una decisión consciente del responsable del proyecto.
+- **Raft**: mTLS con TLS 1.3. Cada conexión, en los dos sentidos, presenta un certificado de la CA del cluster. Un nodo ajeno no puede unirse ni recibir tráfico de raft (`TestForeignCertificateCannotJoin`).
+- **Endpoints internos** (`/internal/blobs`, `/internal/keyring`, `/internal/status`): exigen certificado de nodo verificado por la CA. Sin él responden `401` (`TestInternalRoutesRequireNodeCertificate`). El reenvío entre nodos y la replicación de blobs usan el mismo mTLS.
+- **API de clientes** (`/api/v1`): HTTPS, sin autenticación de cliente, como se decidió. Cualquiera que llegue al puerto puede crear trabajos o leer su estado. El puerto debe quedar en una red privada hasta que haya autenticación de clientes (pendiente, decisión del responsable del proyecto).
+
+Certificados: `dispatch-pki` genera una CA y un certificado por nodo, con IP y nombre en la SAN. La clave de la CA (`ca.key`) debe guardarse fuera de los nodos: quien la tenga puede emitir certificados de nodo.
 
 ### Cluster
 
-- TLS entre nodos y autenticación mutua. Pendiente, junto con la autenticación de clientes.
-- Autorización de operaciones internas. Pendiente, junto con la autenticación de clientes.
+- Autorización de operaciones internas más allá del certificado de nodo: pendiente.
 - Identificadores estables de nodos.
 - Procedimiento seguro de recuperación: no se puede promover un nodo aislado a líder sin un procedimiento de reconfiguración.
-- Cifrado de payloads en reposo. Pendiente de decisión (D-e).
+### Cifrado de blobs en reposo (D-e)
+
+Todos los blobs (peticiones y resultados) se guardan cifrados con **AES-256-GCM**. Formato: `id de clave (4 bytes) || nonce || texto cifrado`. El SHA-256 del contenido en claro es el dato asociado, así que un blob copiado bajo otro nombre no se abre. Tras descifrar se vuelve a comprobar el SHA-256.
+
+El cifrado no tiene modo en claro: sin keyring, `dispatchd` no arranca.
+
+**Keyring.** Un fichero JSON con varias claves y una activa. Cada blob lleva el ID de su clave, así que rotar no obliga a re-cifrar de golpe. Permisos `0600`; si el fichero es accesible por el grupo o por otros, el arranque falla. Está fuera del directorio de datos.
+
+- **Creación inicial**: al formar un cluster nuevo (`-bootstrap` sobre un directorio vacío, sin peer que entregue un keyring), el nodo genera la clave inicial. No hay blobs que reenvolver.
+- **Pérdida del fichero**: el nodo pide el keyring a sus peers por mTLS (`GET /internal/keyring`) y lo guarda. Si ningún peer responde en 15 s, **falla con error**. Nunca genera una clave nueva por su cuenta salvo en el bootstrap.
+- **Rotación**: `dispatch-keys rotate -file keyring.json` añade una clave y la marca como activa. Las anteriores siguen sirviendo para leer. Al arrancar, cada nodo incorpora las claves nuevas de un peer. Un merge rechaza una clave conocida con bytes distintos: nunca sustituye una clave.
+
+**Límites que quedan:**
+
+- **No hay reenvoltura**: los blobs antiguos siguen cifrados con su clave original. Mientras existan, esa clave no puede retirarse. Un comando de reenvoltura queda pendiente.
+- **Rotación en caliente**: un nodo en marcha no recibe claves nuevas hasta reiniciar.
+- **Pérdida total del keyring**: si ningún nodo conserva la clave, los blobs son irrecuperables y los trabajos pendientes no se pueden ejecutar. Hay que guardar una copia del keyring fuera del cluster.
+- **Compromiso de la CA**: quien tenga `ca.key` puede emitir certificados de nodo y pedir el keyring. Por eso la CA debe estar fuera de los nodos.
+- **Durante la ejecución** el contenido está en claro en memoria. El cifrado en memoria queda para más adelante, por decisión del responsable del proyecto.
+- **Log de Raft**: solo contiene referencias por SHA-256, no cabeceras ni cuerpos.
+
+### Despliegue seguro
+
+```sh
+# 1. CA del cluster (una vez, fuera de los nodos). ca.key es secreta.
+dispatch-pki ca -out ./pki
+
+# 2. Certificado por nodo, con la IP que usarán los peers.
+dispatch-pki node -ca ./pki -id n1 -ip 10.0.0.1 -out ./pki
+
+# 3. Keyring de cifrado (una vez, solo en el primer nodo del bootstrap).
+dispatch-keys init -file ./n1-keyring.json
+
+# 4. Arranque. Los demás nodos pueden no tener keyring: lo piden a n1 al arrancar.
+dispatchd -id n1 -data ./data/n1 -raft 10.0.0.1:7001 -http 10.0.0.1:8001 \
+  -peers "n1=10.0.0.1:7001@10.0.0.1:8001,n2=...,n3=..." -bootstrap \
+  -cert ./pki/n1.pem -cert-key ./pki/n1.key -ca ./pki/ca.pem \
+  -key-file ./n1-keyring.json
+```
+
+Los nodos `n2` y `n3` arrancan con `-cert`, `-cert-key`, `-ca` y su propio `-key-file`, sin `-bootstrap`. Si su `-key-file` no existe, lo piden a los peers.
 
 ## 12. Configuración por defecto
 
@@ -468,8 +510,12 @@ Estructurados. Cada línea incluye el ID del trabajo, el número de intento, la 
 ├── README.md
 ├── go.mod
 ├── cmd/
-│   └── dispatchd/
-│       └── main.go          # proceso de un nodo: flags, transporte raft TCP, API HTTP y worker
+│   ├── dispatchd/
+│   │   └── main.go          # proceso de un nodo: flags, transporte raft mTLS, API HTTPS, keyring y worker
+│   ├── dispatch-pki/
+│   │   └── main.go          # CA del cluster y certificados de nodo
+│   └── dispatch-keys/
+│       └── main.go          # keyring de cifrado de blobs: init y rotate
 ├── bench/
 │   └── storage/             # módulo Go separado: evaluación de bbolt frente a Pebble (Fase 2)
 └── internal/
@@ -478,10 +524,13 @@ Estructurados. Cada línea incluye el ID del trabajo, el número de intento, la 
     │   ├── command.go       # comandos de la FSM (incluidos PurgeKeys y FailJob con resultado)
     │   ├── fsm.go           # State, Apply, CheckInvariants
     │   └── snapshot.go      # codificación determinista del estado
-    ├── storage/             # Fase 2
+    ├── pki/                 # CA del cluster y certificados de nodo (mTLS)
+    │   └── pki.go           # NewAuthority, Issue, ServerTLS, PeerTLS, LoadPool
+    ├── storage/             # Fase 2 y cifrado en reposo (D-e)
     │   ├── storage.go       # Dir: logs, snapshots y blobs de un nodo
     │   ├── logs.go          # raft.LogStore y StableStore sobre bbolt, con CRC32C por registro
-    │   └── blobs.go         # payloads direccionados por SHA-256, escritura atómica con fsync
+    │   ├── blobs.go         # payloads direccionados por SHA-256, cifrados, escritura atómica con fsync
+    │   └── seal.go          # keyring con IDs de clave, AES-256-GCM, rotación y merge
     ├── requests/            # Fase 4: validación, canonicalización y decodificación de peticiones
     │   └── spec.go          # Parse, Decode, huella canónica, Idempotency-Key, UUIDv7
     ├── cluster/             # Fases 3 y 4
@@ -490,7 +539,9 @@ Estructurados. Cada línea incluye el ID del trabajo, el número de intento, la 
     │   ├── node.go          # Open, Propose, mantenimiento (leases, purga, GC), Close
     │   ├── worker.go        # reclamo con admisión por host, renovación de leases y registro del resultado
     │   ├── backoff.go       # backoff exponencial con full jitter
-    │   └── http.go          # API /api/v1/requests y endpoints internos de blobs
+    │   ├── tlslayer.go      # transporte raft sobre mTLS
+    │   ├── fetch.go         # descarga de blobs y de keyring entre peers por mTLS
+    │   └── http.go          # API /api/v1/requests (HTTPS) y endpoints internos con certificado de nodo
     └── execution/           # Fase 5: ejecución HTTP
         ├── policy.go        # validación SSRF de IPs efectivas (D-11)
         ├── transport.go     # http.Transport compartido, sin proxy del entorno
@@ -650,7 +701,7 @@ El atraso **no se reproduce** ni con transporte en memoria ni con TCP real. Por 
 **Límites reconocidos (se cierran en la Fase 5 o después):**
 
 - **La ejecución HTTP llegó en la Fase 5**, pero los workers del cluster se inyectan con un `Executor`; las pruebas de la Fase 4 usan ejecutores falsos.
-- **Solo el líder ejecuta (decisión D-a, por ahora).** Un worker de un follower recibe `ErrNotLeader` y no ejecuta nada. Tras una caída del líder no se ejecuta nada hasta que se elige otro. Repartir la ejecución entre followers exige reenviar los comandos de los workers; es un cambio grande que no se justifica mientras el volumen esté por debajo de lo que un líder puede ejecutar.
+- **Solo el líder ejecuta (decisión D-a, confirmada).** Un worker de un follower recibe `ErrNotLeader` y no ejecuta nada. Tras una caída del líder no se ejecuta nada hasta que se elige otro. Repartir la ejecución entre followers exige reenviar los comandos de los workers; es un cambio grande que no se justifica mientras el volumen esté por debajo de lo que un líder puede ejecutar.
 - **Los resultados no se replican por el protocolo de peers.** `GET .../result` responde `503` si el blob del resultado no está en el nodo que atiende la petición. Falta el fetch de blobs desde peers.
 - **Los blobs solo se replican al escribir la petición.** Los blobs de resultado se guardan en el nodo que ejecutó el trabajo.
 
@@ -677,7 +728,7 @@ El atraso **no se reproduce** ni con transporte en memoria ni con TCP real. Por 
 - **Blobs de petición ausentes.** Si el nodo que ejecuta no tiene el payload (p. ej. estaba caído al replicarlo), lo pide a los peers con `FetchBlob`, verifica el checksum y lo guarda. Si ningún peer lo tiene, el intento es recuperable. Cubierto por `TestLeaderWithoutRequestBlobFetchesFromPeer`.
 - **Resultados desde cualquier nodo (decisión D-b: fetch bajo demanda).** `GET .../result` en un nodo que no tiene el resultado lo pide a los peers, lo verifica y lo guarda. El resultado no se replica a una mayoría. Si ningún peer lo tiene (p. ej. el nodo que lo guardó está caído), responde `503`. Cubierto por `TestResultIsFetchedFromNodeThatHoldsIt`.
 - **Failover con ejecución HTTP real.** `TestFailoverWithRealHTTPExecution` levanta tres nodos con transporte en memoria, hace caer al líder (con `Abort`, una caída abrupta) mientras la petición está en curso y comprueba que un superviviente completa el trabajo tras la expiración del lease, con generación nueva y dos intentos en el historial. El destino recibe dos peticiones (at-least-once, D-08). Una prueba mutante que quita la expiración de leases hace fallar esta prueba. Los puntos de caída cubiertos son: tras el reclamo y antes de la petición (`TestCrashAfterClaimBeforeRequest`), y tras la respuesta del destino y antes de confirmar (`TestCrashAfterResponseBeforeCommit`). En este último, el destino recibe la petición dos veces, que es el coste de at-least-once (D-08). No cubre particiones de red ni caídas de procesos reales (`SIGKILL`) con ejecución HTTP: `dispatchd` no permite destinos de loopback por diseño, y una prueba con procesos reales necesitaría un destino accesible.
-- **Las cabeceras del usuario, incluida `Authorization`, se guardan en el blob sin cifrar.** Pendiente de decisión (D-e): cifrado con clave gestionada, o redacción de cabeceras sensibles. Requiere decidir cómo se gestiona la clave. No hay logs de ejecución que las copien.
+- **Cabeceras sensibles cifradas en reposo (decisión D-e, confirmada).** Todos los blobs (peticiones y resultados) se guardan cifrados con AES-256-GCM. Ver la sección 11.
 
 **Criterio:** ninguna petición llega a loopback, redes privadas ni metadata cloud, incluidas las que llegan por redirección. Un `POST` con timeout no se reintenta salvo `retry_unsafe` (`TestPostTimeoutIsNotRetriedWithoutRetryUnsafe`). Un servidor que responde sin parar no agota la memoria: la lectura se corta en 1 MiB. Pruebas: `internal/execution`, más `TestEndToEndHTTPJobs` con un nodo Raft real.
 
@@ -687,7 +738,8 @@ El atraso **no se reproduce** ni con transporte en memoria ni con TCP real. Por 
 - [ ] Logs estructurados con ID, intento, generación y nodo.
 - [x] Apagado ordenado. `Close` deja de reclamar, espera hasta `-drain` (10 s por defecto) a los trabajos en curso, que siguen renovando su lease y pueden completarse, y después para raft. Los que no terminan a tiempo se abandonan sin reportar: su lease vence y otro nodo los reintenta. Esto es un límite: la recuperación tarda lo que dure el lease (30 s por defecto), no es inmediata. Cubierto por `TestCloseDrainsInFlightJob` y `TestCloseAbandonsJobsAfterDrainTimeout`. `Abort` es la caída abrupta, que usan las pruebas de failover.
 - [ ] Alta y baja de nodos mediante reconfiguración de Raft.
-- [ ] TLS entre nodos y autenticación mutua.
+- [x] TLS entre nodos (mTLS, TLS 1.3) y certificados de nodo emitidos por la CA. Cubierto por `TestRaftOverMTLSReplicates`, `TestInternalRoutesRequireNodeCertificate` y las pruebas de procesos.
+- [ ] Autenticación de clientes de la API: pendiente, por decisión del responsable del proyecto.
 - [ ] Procedimientos de backup y restauración del estado.
 - [ ] Pruebas de caos: caídas aleatorias, latencia inyectada, particiones prolongadas.
 - [ ] Pruebas de carga y medición frente a los objetivos de la sección 17.

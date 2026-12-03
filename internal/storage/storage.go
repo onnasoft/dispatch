@@ -19,8 +19,11 @@ type Dir struct {
 	Blobs     *Blobs
 }
 
-// Open abre o crea el directorio de datos.
-func Open(dir string) (*Dir, error) {
+// Open abre o crea el directorio de datos. Los blobs se cifran con s.
+func Open(dir string, s *Sealer) (*Dir, error) {
+	if s == nil {
+		return nil, ErrNoSealer
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -34,7 +37,7 @@ func Open(dir string) (*Dir, error) {
 		logs.Close()
 		return nil, err
 	}
-	blobs, err := OpenBlobs(filepath.Join(dir, "blobs"))
+	blobs, err := OpenBlobs(filepath.Join(dir, "blobs"), s)
 	if err != nil {
 		logs.Close()
 		return nil, err

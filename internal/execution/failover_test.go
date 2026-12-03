@@ -58,8 +58,9 @@ func openCluster3Wrap(t *testing.T, pol Policy, wrap func(raft.ServerID, cluster
 			}
 		}
 	}
+	sealer := testSealer(t)
 	for _, id := range c.ids {
-		n, err := cluster.Open(cluster.Options{
+		n, err := cluster.Open(cluster.Options{Sealer: sealer,
 			ID:        id,
 			DataDir:   t.TempDir(),
 			Transport: c.trs[id],

@@ -35,6 +35,10 @@ type APIOptions struct {
 	// MaxPending limita los trabajos pendientes del cluster (por defecto 10 000).
 	// Al alcanzarlo, POST responde 503 con Retry-After.
 	MaxPending int
+	// Client hace las peticiones a los peers. Debe presentar el certificado del
+	// nodo y verificar la CA del cluster (mTLS). Si es nil, usa las raíces del
+	// sistema: no confía en la CA del cluster, así que los peers fallan cerrado.
+	Client *http.Client
 }
 
 // API expone los endpoints de Dispatch sobre un nodo (README, sección 9).
@@ -55,7 +59,11 @@ func NewAPI(node *Node, opt APIOptions) *API {
 	if opt.MaxPending == 0 {
 		opt.MaxPending = 10_000
 	}
-	return &API{node: node, opt: opt, client: &http.Client{Timeout: opt.Timeout}}
+	client := opt.Client
+	if client == nil {
+		client = &http.Client{Timeout: opt.Timeout}
+	}
+	return &API{node: node, opt: opt, client: client}
 }
 
 // Handler devuelve el enrutador HTTP.
@@ -65,11 +73,29 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/requests/{id}", a.getRequest)
 	mux.HandleFunc("GET /api/v1/requests/{id}/result", a.getResult)
 	mux.HandleFunc("POST /api/v1/requests/{id}/cancel", a.cancelRequest)
-	// Solo para los peers: replicación de blobs entre nodos.
-	mux.HandleFunc("PUT /internal/blobs/{sha}", a.receiveBlob)
-	mux.HandleFunc("GET /internal/blobs/{sha}", a.serveBlob)
-	mux.HandleFunc("GET /internal/status", a.status)
+	// Solo para los peers: exigen un certificado de la CA del cluster (mTLS).
+	mux.HandleFunc("PUT /internal/blobs/{sha}", peerOnly(a.receiveBlob))
+	mux.HandleFunc("GET /internal/blobs/{sha}", peerOnly(a.serveBlob))
+	mux.HandleFunc("GET /internal/keyring", peerOnly(a.serveKeyring))
+	mux.HandleFunc("GET /internal/status", peerOnly(a.status))
 	return mux
+}
+
+// peerOnly exige que la conexión tenga un certificado verificado por la CA del
+// cluster. El handshake TLS ya lo comprobó; aquí se rechaza la conexión anónima.
+func peerOnly(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+			writeError(w, http.StatusUnauthorized, "se requiere certificado de nodo")
+			return
+		}
+		h(w, r)
+	}
+}
+
+// serveKeyring devuelve el keyring de este nodo a un peer que lo ha perdido.
+func (a *API) serveKeyring(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.node.Keyring())
 }
 
 // JobView es la representación pública de un trabajo.
@@ -216,7 +242,7 @@ func (a *API) replicate(ctx context.Context, sha string, blob []byte) error {
 }
 
 func (a *API) sendBlob(ctx context.Context, addr, sha string, blob []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+addr+"/internal/blobs/"+sha, bytes.NewReader(blob))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "https://"+addr+"/internal/blobs/"+sha, bytes.NewReader(blob))
 	if err != nil {
 		return err
 	}
@@ -267,7 +293,7 @@ func (a *API) forward(w http.ResponseWriter, r *http.Request, method, path strin
 		writeError(w, http.StatusServiceUnavailable, "sin líder conocido")
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), method, "http://"+addr+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(r.Context(), method, "https://"+addr+path, bytes.NewReader(body))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

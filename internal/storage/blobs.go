@@ -21,15 +21,20 @@ var ErrChecksumMismatch = errors.New("storage: checksum no coincide")
 // Cada escritura es atómica y durable: fichero temporal, fsync, rename y fsync
 // del directorio. Los payloads no entran en el log de Raft (D-06).
 type Blobs struct {
-	dir string
+	dir    string
+	sealer *Sealer
 }
 
-// OpenBlobs abre o crea el almacén de blobs en dir.
-func OpenBlobs(dir string) (*Blobs, error) {
+// OpenBlobs abre o crea el almacén de blobs. Todo blob se guarda cifrado con s:
+// no hay modo en claro.
+func OpenBlobs(dir string, s *Sealer) (*Blobs, error) {
+	if s == nil {
+		return nil, ErrNoSealer
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Blobs{dir: dir}, nil
+	return &Blobs{dir: dir, sealer: s}, nil
 }
 
 // ValidSHA indica si s es un SHA-256 en hexadecimal minúsculas. Se valida antes de
@@ -73,10 +78,14 @@ func (b *Blobs) PutVerified(sha string, data []byte) error {
 	return b.write(sha, data)
 }
 
-func (b *Blobs) write(sha string, data []byte) error {
+func (b *Blobs) write(sha string, payload []byte) error {
 	final := b.path(sha)
 	if _, err := os.Stat(final); err == nil {
 		return nil // ya existe con este contenido direccionado
+	}
+	data, err := b.sealer.Seal(sha, payload)
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(final), 0o700); err != nil {
 		return err
@@ -117,10 +126,14 @@ func (b *Blobs) Get(sha string) ([]byte, error) {
 	if !ValidSHA(sha) {
 		return nil, fmt.Errorf("storage: SHA-256 inválido %q", sha)
 	}
-	data, err := os.ReadFile(b.path(sha))
+	raw, err := os.ReadFile(b.path(sha))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrBlobNotFound
 	}
+	if err != nil {
+		return nil, err
+	}
+	data, err := b.sealer.Open(sha, raw)
 	if err != nil {
 		return nil, err
 	}

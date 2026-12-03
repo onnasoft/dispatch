@@ -149,7 +149,7 @@ func TestDeleteRangeCompactsPrefix(t *testing.T) {
 
 func TestSnapshotFileDetectsCorruption(t *testing.T) {
 	dir := t.TempDir()
-	d, err := Open(dir)
+	d, err := Open(dir, testSealer(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestSnapshotFileDetectsCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d, err = Open(dir)
+	d, err = Open(dir, testSealer(t))
 	if err != nil {
 		t.Fatal(err)
 	}

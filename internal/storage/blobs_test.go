@@ -10,7 +10,7 @@ import (
 )
 
 func TestBlobPutGetRoundTrip(t *testing.T) {
-	b, err := OpenBlobs(t.TempDir())
+	b, err := OpenBlobs(t.TempDir(), testSealer(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestBlobPutGetRoundTrip(t *testing.T) {
 }
 
 func TestPutVerifiedRejectsWrongChecksum(t *testing.T) {
-	b, _ := OpenBlobs(t.TempDir())
+	b, _ := OpenBlobs(t.TempDir(), testSealer(t))
 	err := b.PutVerified(Sum([]byte("otro")), []byte("payload"))
 	if !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("PutVerified = %v; se esperaba ErrChecksumMismatch", err)
@@ -40,18 +40,20 @@ func TestPutVerifiedRejectsWrongChecksum(t *testing.T) {
 
 func TestGetDetectsCorruptedBlob(t *testing.T) {
 	dir := t.TempDir()
-	b, _ := OpenBlobs(dir)
+	b, _ := OpenBlobs(dir, testSealer(t))
 	sha, _ := b.Put([]byte("sano"))
 	if err := os.WriteFile(filepath.Join(dir, sha[:2], sha), []byte("dañado"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Get(sha); !errors.Is(err, ErrChecksumMismatch) {
-		t.Fatalf("Get de blob dañado = %v; se esperaba ErrChecksumMismatch", err)
+	// Un fichero que no es un blob sellado se rechaza: por clave desconocida si sus
+	// primeros bytes no son un ID conocido, o por autenticación si lo son.
+	if _, err := b.Get(sha); !errors.Is(err, ErrSealed) && !errors.Is(err, ErrUnknownKey) {
+		t.Fatalf("Get de blob dañado = %v; se esperaba rechazo", err)
 	}
 }
 
 func TestInvalidSHAIsRejected(t *testing.T) {
-	b, _ := OpenBlobs(t.TempDir())
+	b, _ := OpenBlobs(t.TempDir(), testSealer(t))
 	for _, bad := range []string{"", "../../etc/passwd", "ABCDEF", "zz"} {
 		if _, err := b.Get(bad); err == nil {
 			t.Fatalf("Get(%q) aceptó un SHA inválido", bad)
@@ -64,7 +66,7 @@ func TestInvalidSHAIsRejected(t *testing.T) {
 
 func TestGCRemovesOnlyOldUnreferencedBlobs(t *testing.T) {
 	dir := t.TempDir()
-	b, _ := OpenBlobs(dir)
+	b, _ := OpenBlobs(dir, testSealer(t))
 	oldOrphan, _ := b.Put([]byte("huérfano-viejo"))
 	oldRef, _ := b.Put([]byte("referenciado-viejo"))
 	newOrphan, _ := b.Put([]byte("huérfano-nuevo"))
@@ -96,7 +98,7 @@ func TestGCRemovesOnlyOldUnreferencedBlobs(t *testing.T) {
 }
 
 func TestDirOpensBlobsStore(t *testing.T) {
-	d, err := Open(t.TempDir())
+	d, err := Open(t.TempDir(), testSealer(t))
 	if err != nil {
 		t.Fatal(err)
 	}

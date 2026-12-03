@@ -18,7 +18,7 @@ import (
 func openNode(t *testing.T) *cluster.Node {
 	t.Helper()
 	addr, tr := raft.NewInmemTransport("")
-	n, err := cluster.Open(cluster.Options{
+	n, err := cluster.Open(cluster.Options{Sealer: testSealer(t),
 		ID:        "n1",
 		DataDir:   t.TempDir(),
 		Transport: tr,

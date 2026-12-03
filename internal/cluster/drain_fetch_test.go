@@ -126,16 +126,16 @@ func TestResultIsFetchedFromNodeThatHoldsIt(t *testing.T) {
 func TestFetchBlobRejectsWrongBytes(t *testing.T) {
 	good := []byte("contenido correcto")
 	sha := storage.Sum(good)
-	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ca := testCA(t)
+	serverCert := testNodeCert(t, ca, "peer")
+	bad := tlsServer(t, ca, serverCert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("contenido falsificado"))
 	}))
-	defer bad.Close()
-	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	okSrv := tlsServer(t, ca, serverCert, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write(good)
 	}))
-	defer okSrv.Close()
-	client := &http.Client{Timeout: 2 * time.Second}
-	host := func(s *httptest.Server) string { return strings.TrimPrefix(s.URL, "http://") }
+	client := mtlsClient(t, ca, testNodeCert(t, ca, "self"))
+	host := func(s *httptest.Server) string { return strings.TrimPrefix(s.URL, "https://") }
 
 	// Con un peer falso y otro correcto, el resultado es el correcto.
 	data, err := FetchBlob(context.Background(), client, map[raft.ServerID]string{

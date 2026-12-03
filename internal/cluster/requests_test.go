@@ -12,15 +12,18 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
+	"github.com/onnasoft/dispatch/internal/pki"
 	"github.com/onnasoft/dispatch/internal/requests"
 )
 
 // apiCluster es un cluster de tres nodos con su API HTTP real en httptest.
 type apiCluster struct {
 	*harness
-	apis  map[raft.ServerID]*API
-	srvs  map[raft.ServerID]*httptest.Server
-	peers map[raft.ServerID]string
+	apis    map[raft.ServerID]*API
+	srvs    map[raft.ServerID]*httptest.Server
+	peers   map[raft.ServerID]string
+	clients map[raft.ServerID]*http.Client // mTLS: presentan el certificado del nodo
+	ca      *pki.Authority
 }
 
 func newAPICluster(t *testing.T, timing Timing) *apiCluster {
@@ -33,21 +36,38 @@ func newAPIClusterWith(t *testing.T, timing Timing, maxPending int) *apiCluster 
 	h := newHarness(t, 3, nil)
 	h.timing = timing
 	h.bootstrap()
+	ca := testCA(t)
 	ac := &apiCluster{
+		ca:      ca,
 		harness: h,
 		apis:    map[raft.ServerID]*API{},
 		srvs:    map[raft.ServerID]*httptest.Server{},
 		peers:   map[raft.ServerID]string{},
+		clients: map[raft.ServerID]*http.Client{},
 	}
+	certs := map[raft.ServerID]*pki.NodeCert{}
 	for _, id := range h.ids {
+		certs[id] = testNodeCert(t, ca, string(id))
+		ac.clients[id] = mtlsClient(t, ca, certs[id])
+	}
+	// Los servidores se crean antes de la API: cada API necesita la dirección de
+	// todos los peers.
+	for _, id := range h.ids {
+		cfg, err := pki.ServerTLS(certs[id], ca.Pool())
+		if err != nil {
+			t.Fatal(err)
+		}
 		srv := httptest.NewUnstartedServer(nil)
+		srv.TLS = cfg
 		ac.srvs[id] = srv
 		ac.peers[id] = srv.Listener.Addr().String()
 	}
 	for _, id := range h.ids {
-		ac.apis[id] = NewAPI(h.nodes[id], APIOptions{Self: id, Peers: ac.peers, Timeout: 3 * time.Second, MaxPending: maxPending})
+		ac.apis[id] = NewAPI(h.nodes[id], APIOptions{
+			Self: id, Peers: ac.peers, Timeout: 3 * time.Second, MaxPending: maxPending, Client: ac.clients[id],
+		})
 		ac.srvs[id].Config.Handler = ac.apis[id].Handler()
-		ac.srvs[id].Start()
+		ac.srvs[id].StartTLS()
 	}
 	t.Cleanup(func() {
 		for _, srv := range ac.srvs {
@@ -60,7 +80,7 @@ func newAPIClusterWith(t *testing.T, timing Timing, maxPending int) *apiCluster 
 // do envía una petición HTTP a un nodo y devuelve el código y el cuerpo.
 func (ac *apiCluster) do(via raft.ServerID, method, path, body string, headers map[string]string) (int, []byte) {
 	ac.t.Helper()
-	req, err := http.NewRequest(method, "http://"+ac.peers[via]+path, strings.NewReader(body))
+	req, err := http.NewRequest(method, "https://"+ac.peers[via]+path, strings.NewReader(body))
 	if err != nil {
 		ac.t.Fatal(err)
 	}
@@ -68,7 +88,7 @@ func (ac *apiCluster) do(via raft.ServerID, method, path, body string, headers m
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	resp, err := ac.clients[via].Do(req)
 	if err != nil {
 		ac.t.Fatalf("%s %s vía %s: %v", method, path, via, err)
 	}
@@ -261,8 +281,8 @@ func TestQueueLimitReturns503WithRetryAfter(t *testing.T) {
 	ac.create(lid, validBody("q1"), nil)
 	_, keep := ac.create(lid, validBody("q2"), map[string]string{"Idempotency-Key": "clave-q2"})
 
-	req, _ := http.NewRequest(http.MethodPost, "http://"+ac.peers[lid]+"/api/v1/requests", strings.NewReader(validBody("q3")))
-	resp, err := http.DefaultClient.Do(req)
+	req, _ := http.NewRequest(http.MethodPost, "https://"+ac.peers[lid]+"/api/v1/requests", strings.NewReader(validBody("q3")))
+	resp, err := ac.clients[lid].Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

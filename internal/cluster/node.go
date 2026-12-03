@@ -94,6 +94,8 @@ type Options struct {
 	Tune func(*raft.Config)
 	// Timing ajusta el mantenimiento y los reintentos. Los ceros usan valores de producción.
 	Timing Timing
+	// Sealer cifra los blobs en disco. Es obligatorio: no hay modo en claro.
+	Sealer *storage.Sealer
 }
 
 // Node es un miembro del cluster: raft, la FSM, el almacenamiento durable y los
@@ -103,6 +105,7 @@ type Node struct {
 	r       *raft.Raft
 	machine *Machine
 	dir     *storage.Dir
+	sealer  *storage.Sealer
 	timing  Timing
 
 	// flush avisa al propagador de que hay escrituras confirmadas pendientes de
@@ -121,7 +124,10 @@ type Node struct {
 // Open arranca un nodo sobre su directorio de datos. Si el directorio ya tiene
 // estado, raft lo recupera desde el último snapshot y el log.
 func Open(opt Options) (*Node, error) {
-	dir, err := storage.Open(opt.DataDir)
+	if opt.Sealer == nil {
+		return nil, storage.ErrNoSealer
+	}
+	dir, err := storage.Open(opt.DataDir, opt.Sealer)
 	if err != nil {
 		return nil, err
 	}
@@ -141,6 +147,7 @@ func Open(opt Options) (*Node, error) {
 		r:       r,
 		machine: m,
 		dir:     dir,
+		sealer:  opt.Sealer,
 		timing:  opt.Timing.withDefaults(),
 		flush:   make(chan struct{}, 1),
 		done:    make(chan struct{}),
@@ -371,4 +378,10 @@ func (n *Node) shutdown() error {
 		n.closeErr = n.dir.Close()
 	})
 	return n.closeErr
+}
+
+// Keyring devuelve una copia del keyring de cifrado de este nodo. Un peer que ha
+// perdido el suyo lo pide por mTLS (FetchKeyring).
+func (n *Node) Keyring() *storage.Keyring {
+	return n.sealer.Keyring()
 }

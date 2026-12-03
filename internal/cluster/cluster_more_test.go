@@ -84,8 +84,9 @@ func newTCPCluster(t *testing.T) []*tcpMember {
 			m.tr.Close()
 		}
 	})
+	sealer := testSealer(t) // un keyring por cluster: los blobs se comparten
 	for _, m := range members {
-		n, err := Open(Options{ID: m.id, DataDir: filepath.Join(root, string(m.id)), Transport: m.tr, Tune: fastTune(nil)})
+		n, err := Open(Options{Sealer: sealer, ID: m.id, DataDir: filepath.Join(root, string(m.id)), Transport: m.tr, Tune: fastTune(nil)})
 		if err != nil {
 			t.Fatalf("Open(%s): %v", m.id, err)
 		}

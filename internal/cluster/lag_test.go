@@ -113,8 +113,9 @@ func runLagTCP(t *testing.T, iters int) (lagged int, worst time.Duration) {
 		servers = append(servers, raft.Server{ID: id, Address: tr.LocalAddr()})
 	}
 	nodes := map[raft.ServerID]*Node{}
+	sealer := testSealer(t)
 	for _, id := range ids {
-		n, err := Open(Options{
+		n, err := Open(Options{Sealer: sealer,
 			ID:        id,
 			DataDir:   t.TempDir(),
 			Transport: trs[id],

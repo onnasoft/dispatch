@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -38,7 +39,7 @@ func FetchBlob(ctx context.Context, client *http.Client, peers map[raft.ServerID
 }
 
 func fetchFrom(ctx context.Context, client *http.Client, addr, sha string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/internal/blobs/"+sha, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/internal/blobs/"+sha, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -61,4 +62,34 @@ func fetchFrom(ctx context.Context, client *http.Client, addr, sha string) ([]by
 		return nil, errors.New("checksum no coincide")
 	}
 	return data, nil
+}
+
+// ErrKeyUnavailable indica que ningún peer pudo entregar el keyring.
+var ErrKeyUnavailable = errors.New("cluster: ningún peer entregó el keyring de cifrado")
+
+// FetchKeyring pide el keyring a los peers, en orden, hasta que uno responda con
+// un keyring válido. Es la recuperación de la clave cuando el nodo la ha perdido.
+// Sin peers que respondan, devuelve ErrKeyUnavailable: el nodo no arranca sin
+// claves.
+func FetchKeyring(ctx context.Context, client *http.Client, peers map[raft.ServerID]string, self raft.ServerID) (*storage.Keyring, error) {
+	for id, addr := range peers {
+		if id == self {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/internal/keyring", nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		var k storage.Keyring
+		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&k)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && err == nil {
+			return &k, nil
+		}
+	}
+	return nil, ErrKeyUnavailable
 }

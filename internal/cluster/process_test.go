@@ -3,6 +3,8 @@ package cluster
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/onnasoft/dispatch/internal/pki"
+	"github.com/onnasoft/dispatch/internal/storage"
 	"net"
 	"net/http"
 	"os"
@@ -28,6 +30,9 @@ type cluster3 struct {
 	t      *testing.T
 	bin    string
 	peers  string
+	key    string               // keyring de cifrado compartido por los tres nodos
+	ca     string               // certificado de la CA del cluster
+	certs  map[string][2]string // id -> {certificado, clave} de cada nodo
 	procs  map[string]*proceso
 	order  []string
 	client *http.Client
@@ -58,15 +63,57 @@ func freeAddr(t *testing.T) string {
 func newCluster3(t *testing.T) *cluster3 {
 	t.Helper()
 	c := &cluster3{
-		t:      t,
-		bin:    buildDispatchd(t),
-		procs:  map[string]*proceso{},
-		client: &http.Client{Timeout: 15 * time.Second},
+		t:     t,
+		bin:   buildDispatchd(t),
+		procs: map[string]*proceso{},
+		certs: map[string][2]string{},
 	}
 	root := t.TempDir()
+
+	// CA del cluster y keyring compartido, como los produciría el operador.
+	ca, err := pki.NewAuthority("atlas-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ca.WriteCA(root); err != nil {
+		t.Fatal(err)
+	}
+	c.ca = filepath.Join(root, "ca.pem")
+	kr, err := storage.NewKeyring()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.key = filepath.Join(root, "keyring.json")
+	if err := storage.SaveKeyring(c.key, kr); err != nil {
+		t.Fatal(err)
+	}
+	// Cada nodo tiene su propia copia del keyring, como en un despliegue real.
+	keyBytes, err := os.ReadFile(c.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Certificado del cliente de prueba: presenta mTLS a la API interna.
+	tester, err := ca.Issue("tester", []net.IP{net.ParseIP("127.0.0.1")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientTLS, err := pki.PeerTLS(tester, ca.Pool())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.client = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{TLSClientConfig: clientTLS}}
 	var peers []string
 	for i := 1; i <= 3; i++ {
 		id := fmt.Sprintf("p%d", i)
+		nodeCert, err := ca.Issue(id, []net.IP{net.ParseIP("127.0.0.1")}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths := writeCert(t, root, id, nodeCert)
+		c.certs[id] = [2]string{paths.cert, paths.key}
+		if err := os.WriteFile(c.keyPath(id), keyBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		p := &proceso{
 			id:       id,
 			raftAddr: freeAddr(t),
@@ -100,6 +147,8 @@ func (c *cluster3) start(id string) {
 	args := []string{
 		"-id", id, "-data", p.dir, "-raft", p.raftAddr, "-http", p.httpAddr,
 		"-peers", c.peers, "-heartbeat", "100ms", "-timeout", "3s",
+		"-key-file", c.keyPath(id),
+		"-cert", c.certs[id][0], "-cert-key", c.certs[id][1], "-ca", c.ca,
 	}
 	if id == "p1" {
 		args = append(args, "-bootstrap")
@@ -131,7 +180,7 @@ func (c *cluster3) kill(id string) {
 
 func (c *cluster3) status(id string) (StatusResponse, error) {
 	var s StatusResponse
-	resp, err := c.client.Get("http://" + c.procs[id].httpAddr + "/internal/status")
+	resp, err := c.client.Get("https://" + c.procs[id].httpAddr + "/internal/status")
 	if err != nil {
 		return s, err
 	}
@@ -155,7 +204,7 @@ func (c *cluster3) running() []string {
 func (c *cluster3) post(id string, n int) (int, string) {
 	c.t.Helper()
 	body := fmt.Sprintf(`{"method":"POST","url":"http://10.0.0.1:9/hook/%d","body":"payload-%d"}`, n, n)
-	resp, err := c.client.Post("http://"+c.procs[id].httpAddr+"/api/v1/requests", "application/json", strings.NewReader(body))
+	resp, err := c.client.Post("https://"+c.procs[id].httpAddr+"/api/v1/requests", "application/json", strings.NewReader(body))
 	if err != nil {
 		c.t.Fatalf("POST a %s: %v", id, err)
 	}
@@ -168,7 +217,7 @@ func (c *cluster3) post(id string, n int) (int, string) {
 // getJob consulta un trabajo en un nodo y devuelve su código HTTP.
 func (c *cluster3) getJob(id, jobID string) int {
 	c.t.Helper()
-	resp, err := c.client.Get("http://" + c.procs[id].httpAddr + "/api/v1/requests/" + jobID)
+	resp, err := c.client.Get("https://" + c.procs[id].httpAddr + "/api/v1/requests/" + jobID)
 	if err != nil {
 		c.t.Fatalf("GET en %s: %v", id, err)
 	}
@@ -352,4 +401,89 @@ func tailLines(s string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n")
+}
+
+type certPaths struct{ cert, key string }
+
+// writeCert escribe el certificado y la clave de un nodo en root.
+func writeCert(t *testing.T, root, id string, c *pki.NodeCert) certPaths {
+	t.Helper()
+	p := certPaths{cert: filepath.Join(root, id+".pem"), key: filepath.Join(root, id+".key")}
+	if err := os.WriteFile(p.cert, c.CertPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.key, c.KeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// keyPath es el keyring de un nodo.
+func (c *cluster3) keyPath(id string) string {
+	return filepath.Join(filepath.Dir(c.key), id+"-keyring.json")
+}
+
+// TestProcessRecoversLostKeyFromPeer: un nodo que pierde su keyring lo pide a un
+// peer por mTLS, arranca y vuelve a tener la misma clave activa.
+func TestProcessRecoversLostKeyFromPeer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("prueba de procesos: omitida con -short")
+	}
+	c := newCluster3(t)
+	for _, id := range c.order {
+		c.start(id)
+	}
+	c.waitLeader(20 * time.Second)
+
+	before, err := storage.LoadKeyring(c.keyPath("p3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.kill("p3")
+	if err := os.Remove(c.keyPath("p3")); err != nil {
+		t.Fatal(err)
+	}
+	c.start("p3")
+	c.eventually(25*time.Second, "p3 arranca con el keyring recuperado", func() bool {
+		_, err := c.status("p3")
+		return err == nil
+	})
+	after, err := storage.LoadKeyring(c.keyPath("p3"))
+	if err != nil {
+		t.Fatalf("el keyring recuperado no se guardó: %v", err)
+	}
+	if after.Active != before.Active {
+		t.Fatalf("clave activa tras recuperar: %d; se esperaba %d", after.Active, before.Active)
+	}
+}
+
+// TestProcessWithoutKeyAndWithoutPeersFails: un nodo sin keyring y sin peers que
+// respondan no arranca: falla con error explícito. Nunca genera una clave nueva
+// por su cuenta (solo el bootstrap de un cluster vacío lo hace).
+func TestProcessWithoutKeyAndWithoutPeersFails(t *testing.T) {
+	if testing.Short() {
+		t.Skip("prueba de procesos: omitida con -short")
+	}
+	c := newCluster3(t)
+	if err := os.Remove(c.keyPath("p2")); err != nil {
+		t.Fatal(err)
+	}
+	c.start("p2")
+	p := c.procs["p2"]
+	done := make(chan error, 1)
+	go func() { done <- p.cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("un nodo sin clave y sin peers debe terminar con error")
+		}
+	case <-time.After(30 * time.Second):
+		p.cmd.Process.Kill()
+		t.Fatal("el nodo sin clave no terminó")
+	}
+	b, _ := os.ReadFile(p.logPath)
+	if !strings.Contains(string(b), "ningún peer") {
+		t.Fatalf("el error no explica la falta de clave:\n%s", tailLines(string(b), 20))
+	}
+	p.cmd = nil
 }

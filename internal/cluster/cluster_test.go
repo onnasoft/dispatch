@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/raft"
 	"github.com/onnasoft/dispatch/internal/fsm"
+	"github.com/onnasoft/dispatch/internal/storage"
 )
 
 // harness es un cluster de nodos en el mismo proceso, unidos por transporte en
@@ -23,7 +24,8 @@ type harness struct {
 	trans  map[raft.ServerID]*raft.InmemTransport
 	nodes  map[raft.ServerID]*Node // nil si está parado
 	tune   func(*raft.Config)
-	timing Timing // tiempos de mantenimiento; cero = producción
+	timing Timing          // tiempos de mantenimiento; cero = producción
+	sealer *storage.Sealer // keyring compartido por el cluster
 }
 
 // fastTune acorta los tiempos de raft para que las pruebas sean rápidas.
@@ -44,12 +46,13 @@ func fastTune(extra func(*raft.Config)) func(*raft.Config) {
 func newHarness(t *testing.T, n int, extra func(*raft.Config)) *harness {
 	t.Helper()
 	h := &harness{
-		t:     t,
-		addr:  map[raft.ServerID]raft.ServerAddress{},
-		dirs:  map[raft.ServerID]string{},
-		trans: map[raft.ServerID]*raft.InmemTransport{},
-		nodes: map[raft.ServerID]*Node{},
-		tune:  fastTune(extra),
+		sealer: testSealer(t),
+		t:      t,
+		addr:   map[raft.ServerID]raft.ServerAddress{},
+		dirs:   map[raft.ServerID]string{},
+		trans:  map[raft.ServerID]*raft.InmemTransport{},
+		nodes:  map[raft.ServerID]*Node{},
+		tune:   fastTune(extra),
 	}
 	root := t.TempDir()
 	for i := 1; i <= n; i++ {
@@ -81,7 +84,7 @@ func (h *harness) start(id raft.ServerID) {
 		tr.Connect(h.addr[other], h.trans[other])
 		h.trans[other].Connect(h.addr[id], tr)
 	}
-	n, err := Open(Options{ID: id, DataDir: h.dirs[id], Transport: tr, Tune: h.tune, Timing: h.timing})
+	n, err := Open(Options{Sealer: h.sealer, ID: id, DataDir: h.dirs[id], Transport: tr, Tune: h.tune, Timing: h.timing})
 	if err != nil {
 		h.t.Fatalf("Open(%s): %v", id, err)
 	}

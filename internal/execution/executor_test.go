@@ -22,7 +22,7 @@ var loopbackOK = Policy{Allow: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/3
 
 func newBlobs(t *testing.T) *storage.Blobs {
 	t.Helper()
-	b, err := storage.OpenBlobs(t.TempDir())
+	b, err := storage.OpenBlobs(t.TempDir(), testSealer(t))
 	if err != nil {
 		t.Fatal(err)
 	}
