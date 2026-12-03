@@ -1,7 +1,6 @@
 package cluster
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -132,7 +131,7 @@ func (c *cluster3) kill(id string) {
 
 func (c *cluster3) status(id string) (StatusResponse, error) {
 	var s StatusResponse
-	resp, err := c.client.Get("http://" + c.procs[id].httpAddr + "/v1/status")
+	resp, err := c.client.Get("http://" + c.procs[id].httpAddr + "/internal/status")
 	if err != nil {
 		return s, err
 	}
@@ -152,13 +151,26 @@ func (c *cluster3) running() []string {
 	return out
 }
 
-// post envía un trabajo a un nodo y devuelve el código HTTP.
-func (c *cluster3) post(id, jobID string) int {
+// post encarga una petición en un nodo y devuelve el código y el id devuelto.
+func (c *cluster3) post(id string, n int) (int, string) {
 	c.t.Helper()
-	body, _ := json.Marshal(map[string]any{"id": jobID, "max_attempts": 3})
-	resp, err := c.client.Post("http://"+c.procs[id].httpAddr+"/v1/jobs", "application/json", bytes.NewReader(body))
+	body := fmt.Sprintf(`{"method":"POST","url":"https://example.com/hook/%d","body":"payload-%d"}`, n, n)
+	resp, err := c.client.Post("http://"+c.procs[id].httpAddr+"/api/v1/requests", "application/json", strings.NewReader(body))
 	if err != nil {
 		c.t.Fatalf("POST a %s: %v", id, err)
+	}
+	defer resp.Body.Close()
+	var r CreateResponse
+	json.NewDecoder(resp.Body).Decode(&r)
+	return resp.StatusCode, r.ID
+}
+
+// getJob consulta un trabajo en un nodo y devuelve su código HTTP.
+func (c *cluster3) getJob(id, jobID string) int {
+	c.t.Helper()
+	resp, err := c.client.Get("http://" + c.procs[id].httpAddr + "/api/v1/requests/" + jobID)
+	if err != nil {
+		c.t.Fatalf("GET en %s: %v", id, err)
 	}
 	defer resp.Body.Close()
 	return resp.StatusCode
@@ -246,68 +258,94 @@ func TestProcessesFormClusterForwardAndSurviveCrashes(t *testing.T) {
 	}
 	lid := c.waitLeader(20 * time.Second)
 
-	// Escrituras repartidas entre los tres nodos: los followers las reenvían.
+	// Escrituras repartidas entre los tres nodos: los followers reenvían.
+	n := 0
 	for i := 0; i < 6; i++ {
 		via := c.order[i%3]
-		if code := c.post(via, fmt.Sprintf("j-%d", i)); code != http.StatusAccepted {
-			t.Fatalf("POST via %s (%s): %d; se esperaba 202", via, c.procs[via].raftAddr, code)
+		code, _ := c.post(via, n)
+		n++
+		if code != http.StatusAccepted {
+			t.Fatalf("POST vía %s: %d; se esperaba 202", via, code)
 		}
 	}
 	c.waitConverged(6, 20*time.Second)
 
-	// Lectura local en un follower.
-	resp, err := c.client.Get("http://" + c.procs[c.followers(lid)[0]].httpAddr + "/v1/jobs/j-0")
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET j-0 en follower: %v %v", resp, err)
+	// Consulta en un follower y trabajo inexistente.
+	f1 := c.followers(lid)[0]
+	code, firstID := c.post(f1, n)
+	n++
+	if code != http.StatusAccepted {
+		t.Fatalf("POST para el trabajo de consulta: %d", code)
 	}
-	resp.Body.Close()
-	resp, err = c.client.Get("http://" + c.procs[lid].httpAddr + "/v1/jobs/no-existe")
-	if err != nil || resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("GET de trabajo inexistente: %v %v", resp, err)
+	c.waitConverged(7, 20*time.Second)
+	if got := c.getJob(f1, firstID); got != http.StatusOK {
+		t.Fatalf("GET del trabajo en follower = %d; se esperaba 200", got)
 	}
-	resp.Body.Close()
+	if got := c.getJob(lid, "no-existe"); got != http.StatusNotFound {
+		t.Fatalf("GET de trabajo inexistente = %d; se esperaba 404", got)
+	}
 
 	// Caída de un follower: el cluster sigue aceptando escrituras.
-	f1 := c.followers(lid)[0]
 	c.kill(f1)
 	for i := 0; i < 4; i++ {
-		if code := c.post(lid, fmt.Sprintf("k-%d", i)); code != http.StatusAccepted {
+		if code, _ := c.post(lid, n); code != http.StatusAccepted {
 			t.Fatalf("con un nodo caído, POST = %d; se esperaba 202", code)
 		}
+		n++
 	}
-	c.waitConverged(10, 20*time.Second)
+	c.waitConverged(11, 20*time.Second)
 
-	// Caída del segundo follower: sin quórum, la escritura responde 503 y no se confirma.
-	f2 := c.followers(lid)[0]
-	c.kill(f2)
-	if code := c.post(lid, "rechazada"); code != http.StatusServiceUnavailable {
+	// Reinicio del follower caído: se pone al día desde disco y desde el líder.
+	c.start(f1)
+	c.waitConverged(11, 20*time.Second)
+
+	// Un 202 debe sobrevivir a la caída del nodo que lo recibió: el payload y el
+	// trabajo están en una mayoría antes de responder.
+	code, survivorID := c.post(lid, n)
+	n++
+	if code != http.StatusAccepted {
+		t.Fatalf("POST antes de la caída del líder: %d", code)
+	}
+	c.waitConverged(12, 20*time.Second)
+	c.kill(lid)
+	newLeader := c.waitLeader(20 * time.Second)
+	if newLeader == lid {
+		t.Fatalf("el líder caído sigue apareciendo como líder")
+	}
+	for _, id := range c.running() {
+		if got := c.getJob(id, survivorID); got != http.StatusOK {
+			t.Fatalf("tras caer el receptor, el trabajo no está en %s (código %d)", id, got)
+		}
+	}
+
+	// Sin quórum (dos caídos de tres): 503 y el superviviente no cambia su estado.
+	other := c.followers(newLeader)[0]
+	c.kill(other)
+	if code, _ := c.post(c.running()[0], n); code != http.StatusServiceUnavailable {
 		t.Fatalf("sin quórum, POST = %d; se esperaba 503", code)
 	}
-	s, err := c.status(lid)
-	if err != nil || s.Jobs != 10 {
-		t.Fatalf("sin quórum, el superviviente tiene %d trabajos (err %v); se esperaban 10", s.Jobs, err)
+	s, err := c.status(c.running()[0])
+	if err != nil || s.Jobs != 12 {
+		t.Fatalf("sin quórum, el superviviente tiene %d trabajos (err %v); se esperaban 12", s.Jobs, err)
 	}
 
-	// Reinicio de los caídos: recuperan desde disco y se ponen al día.
-	c.start(f1)
-	c.start(f2)
+	// Recuperación completa: los caídos vuelven desde disco y el cluster acepta de nuevo.
+	c.start(lid)
+	c.start(other)
 	c.waitLeader(20 * time.Second)
-	// Un reintento puede encontrar el trabajo ya confirmado por el primer intento: 409 también es válido.
 	c.eventually(20*time.Second, "escritura aceptada tras recuperar quórum", func() bool {
-		code := c.post(c.order[0], "tras-recuperar")
-		return code == http.StatusAccepted || code == http.StatusConflict
+		code, _ := c.post(c.order[0], n)
+		return code == http.StatusAccepted
 	})
-	// Antes de la caída había 10 trabajos. "tras-recuperar" suma 1 y "rechazada"
-	// suma 1 solo si llegó a confirmarse al volver el quórum: son válidos 11 o 12.
-	var n int
-	c.eventually(20*time.Second, "11 o 12 trabajos en el nodo p1", func() bool {
-		s, err := c.status(c.order[0])
-		n = s.Jobs
-		return err == nil && (n == 11 || n == 12)
-	})
-	c.waitConverged(n, 20*time.Second)
+	c.waitConverged(13, 20*time.Second)
+	for _, id := range c.order {
+		if got := c.getJob(id, survivorID); got != http.StatusOK {
+			t.Fatalf("tras la recuperación, %s no tiene el trabajo sobreviviente (%d)", id, got)
+		}
+	}
 }
 
+// tailLines devuelve las últimas n líneas de s, para volcar logs al fallar.
 func tailLines(s string, n int) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	if len(lines) > n {

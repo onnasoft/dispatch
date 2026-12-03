@@ -36,6 +36,8 @@ func encodeCommand(c fsm.Command) ([]byte, error) {
 		name = "FailJob"
 	case fsm.CancelJob:
 		name = "CancelJob"
+	case fsm.PurgeKeys:
+		name = "PurgeKeys"
 	default:
 		return nil, fmt.Errorf("%w: tipo %T", fsm.ErrInvalidCommand, c)
 	}
@@ -69,6 +71,8 @@ func decodeCommand(b []byte) (fsm.Command, error) {
 		return decodeAs[fsm.FailJob](e.Body)
 	case "CancelJob":
 		return decodeAs[fsm.CancelJob](e.Body)
+	case "PurgeKeys":
+		return decodeAs[fsm.PurgeKeys](e.Body)
 	}
 	return nil, fmt.Errorf("%w: comando %q", fsm.ErrInvalidCommand, e.Type)
 }

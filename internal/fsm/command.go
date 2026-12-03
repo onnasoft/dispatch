@@ -85,6 +85,13 @@ type CancelJob struct {
 	At    time.Time
 }
 
+// PurgeKeys elimina las claves de idempotencia cuyo trabajo se creó hace más de
+// IdempotencyRetention, medido con At (D-07).
+type PurgeKeys struct {
+	At time.Time
+}
+
+func (PurgeKeys) isCommand()   {}
 func (CreateJob) isCommand()   {}
 func (ClaimJob) isCommand()    {}
 func (RenewLease) isCommand()  {}

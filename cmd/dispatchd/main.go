@@ -66,7 +66,7 @@ func main() {
 		}
 	}
 
-	api := cluster.NewAPI(node, raft.ServerID(*id), httpPeers, *timeout)
+	api := cluster.NewAPI(node, cluster.APIOptions{Self: raft.ServerID(*id), Peers: httpPeers, Timeout: *timeout})
 	srv := &http.Server{Addr: *httpAddr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

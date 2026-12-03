@@ -700,3 +700,49 @@ func TestUnknownCommandRejected(t *testing.T) {
 	_, err := NewState().Apply(nil)
 	expectErr(t, err, ErrInvalidCommand)
 }
+
+func TestClaimReturnsGeneration(t *testing.T) {
+	s := NewState()
+	createJob(t, s, "g", 3)
+	r := mustApply(t, s, ClaimJob{JobID: "g", NodeID: "n", WorkerID: "w", At: t0, LeaseDuration: leaseDur})
+	if r.Generation != 1 {
+		t.Fatalf("Generation = %d; se esperaba 1", r.Generation)
+	}
+}
+
+func TestPurgeKeysRemovesOnlyOldKeys(t *testing.T) {
+	s := NewState()
+	old := t0
+	mustApply(t, s, CreateJob{JobID: "viejo", At: old, MaxAttempts: 1, IdempotencyKey: "k-viejo", Fingerprint: "f", Request: req()})
+	fresh := t0.Add(IdempotencyRetention - time.Minute)
+	mustApply(t, s, CreateJob{JobID: "nuevo", At: fresh, MaxAttempts: 1, IdempotencyKey: "k-nuevo", Fingerprint: "f", Request: req()})
+
+	// Antes de 24 h no se purga nada.
+	mustApply(t, s, PurgeKeys{At: fresh})
+	if _, keys := snapshot(s); len(keys) != 2 {
+		t.Fatalf("purga prematura: quedan %d claves", len(keys))
+	}
+
+	// Pasadas 24 h desde el primero, solo se purga su clave.
+	mustApply(t, s, PurgeKeys{At: old.Add(IdempotencyRetention + time.Second)})
+	_, keys := snapshot(s)
+	if _, ok := keys["k-viejo"]; ok {
+		t.Fatal("la clave vencida sigue reservada")
+	}
+	if _, ok := keys["k-nuevo"]; !ok {
+		t.Fatal("la clave vigente se purgó")
+	}
+	// El trabajo sigue existiendo: solo se libera la clave.
+	if _, ok := s.Get("viejo"); !ok {
+		t.Fatal("la purga borró el trabajo")
+	}
+	if err := s.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPurgeKeysRejectsZeroTime(t *testing.T) {
+	s := NewState()
+	_, err := s.Apply(PurgeKeys{})
+	expectErr(t, err, ErrInvalidCommand)
+}

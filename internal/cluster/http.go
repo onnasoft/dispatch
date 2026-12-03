@@ -2,61 +2,87 @@ package cluster
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/hashicorp/raft"
 	"github.com/onnasoft/dispatch/internal/fsm"
+	"github.com/onnasoft/dispatch/internal/requests"
+	"github.com/onnasoft/dispatch/internal/storage"
 )
 
-// hopHeader marca una petición reenviada por un follower. El líder que la
-// recibe no la reenvía de nuevo: así no hay bucles entre nodos.
+// hopHeader marca una petición reenviada por un follower. El líder que la recibe
+// no la reenvía de nuevo, así que no hay bucles entre nodos.
 const hopHeader = "X-Dispatch-Hop"
 
-// API es una interfaz HTTP mínima sobre el nodo. Sirve para probar el cluster
-// de punta a punta (reenvío al líder, 503 sin quórum, convergencia). La API v1
-// definitiva está en la sección 9 del README.
-type API struct {
-	node    *Node
-	self    raft.ServerID
-	peers   map[raft.ServerID]string // dirección HTTP de cada miembro
-	timeout time.Duration            // tiempo máximo para confirmar una escritura
-	client  *http.Client
+var errNoReplicationQuorum = errors.New("no se replicó el payload a una mayoría")
+
+// APIOptions configura la API HTTP de un nodo.
+type APIOptions struct {
+	Self    raft.ServerID
+	Peers   map[raft.ServerID]string // dirección HTTP de cada miembro, incluido este nodo
+	Timeout time.Duration            // tiempo máximo para confirmar una escritura
+	MaxBody int64                    // tamaño máximo del payload de una petición (por defecto 1 MiB)
 }
 
-// NewAPI crea la API de un nodo. peers asigna a cada miembro su dirección HTTP
-// ("host:puerto"), incluido este nodo.
-func NewAPI(node *Node, self raft.ServerID, peers map[raft.ServerID]string, timeout time.Duration) *API {
-	return &API{
-		node:    node,
-		self:    self,
-		peers:   peers,
-		timeout: timeout,
-		client:  &http.Client{Timeout: timeout + 2*time.Second},
+// API expone los endpoints de Dispatch sobre un nodo (README, sección 9).
+type API struct {
+	node   *Node
+	opt    APIOptions
+	client *http.Client
+}
+
+// NewAPI crea la API de un nodo.
+func NewAPI(node *Node, opt APIOptions) *API {
+	if opt.Timeout == 0 {
+		opt.Timeout = 5 * time.Second
 	}
+	if opt.MaxBody == 0 {
+		opt.MaxBody = 1 << 20
+	}
+	return &API{node: node, opt: opt, client: &http.Client{Timeout: opt.Timeout}}
 }
 
 // Handler devuelve el enrutador HTTP.
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/jobs", a.createJob)
-	mux.HandleFunc("GET /v1/jobs/{id}", a.getJob)
-	mux.HandleFunc("GET /v1/status", a.status)
+	mux.HandleFunc("POST /api/v1/requests", a.createRequest)
+	mux.HandleFunc("GET /api/v1/requests/{id}", a.getRequest)
+	mux.HandleFunc("GET /api/v1/requests/{id}/result", a.getResult)
+	mux.HandleFunc("POST /api/v1/requests/{id}/cancel", a.cancelRequest)
+	// Solo para los peers: replicación de blobs entre nodos.
+	mux.HandleFunc("PUT /internal/blobs/{sha}", a.receiveBlob)
+	mux.HandleFunc("GET /internal/status", a.status)
 	return mux
 }
 
-type createRequest struct {
-	ID          string `json:"id"`
-	MaxAttempts int    `json:"max_attempts"`
+// JobView es la representación pública de un trabajo.
+type JobView struct {
+	ID               string    `json:"id"`
+	Status           string    `json:"status"`
+	Attempts         int       `json:"attempts"`
+	MaxAttempts      int       `json:"max_attempts"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+	AvailableAt      time.Time `json:"available_at"`
+	LastError        string    `json:"last_error,omitempty"`
+	ResultStatusCode int       `json:"result_status_code,omitempty"`
+	HasResult        bool      `json:"has_result"`
 }
 
-type createResponse struct {
-	ID string `json:"id"`
+// CreateResponse es la respuesta de POST /api/v1/requests.
+type CreateResponse struct {
+	ID      string `json:"id"`
+	Created bool   `json:"created"`
 }
 
 // StatusResponse es el estado local de un nodo. Digest es el hash del estado
@@ -70,43 +96,147 @@ type StatusResponse struct {
 	Raft   map[string]string `json:"raft"`
 }
 
-func (a *API) createJob(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+func (a *API) createRequest(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, a.opt.MaxBody+64<<10))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "cuerpo ilegible")
+		writeTooLargeOr(w, err)
 		return
 	}
-	var req createRequest
-	if err := json.Unmarshal(body, &req); err != nil || req.ID == "" {
-		writeError(w, http.StatusBadRequest, "se requiere un JSON con id")
+	key := r.Header.Get("Idempotency-Key")
+	if key != "" {
+		if err := requests.ValidateIdempotencyKey(key); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	p, err := requests.Parse(raw, a.opt.MaxBody)
+	if errors.Is(err, requests.ErrTooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
-	if req.MaxAttempts == 0 {
-		req.MaxAttempts = 3
+	var ve *requests.Error
+	if errors.As(err, &ve) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": ve.Message, "field": ve.Field})
+		return
 	}
-	if !a.node.IsLeader() {
-		a.forward(w, r, body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	sum := sha256.Sum256(body)
-	cmd := fsm.CreateJob{
-		JobID:       req.ID,
-		At:          time.Now().UTC(),
-		MaxAttempts: req.MaxAttempts,
-		Request:     fsm.PayloadRef{SHA256: hex.EncodeToString(sum[:]), Size: int64(len(body))},
+	if !a.node.IsLeader() {
+		a.forward(w, r, http.MethodPost, "/api/v1/requests", raw)
+		return
 	}
-	_, err = a.node.Propose(cmd, a.timeout)
+
+	// Orden del README (sección 7): blob local con fsync, réplicas a mayoría,
+	// y solo después CreateJob en el log. El 202 sale cuando el comando se confirma.
+	if err := a.node.Blobs().PutVerified(p.SHA256, p.Blob); err != nil {
+		writeError(w, http.StatusInternalServerError, "no se pudo guardar el payload")
+		return
+	}
+	if err := a.replicate(r.Context(), p.SHA256, p.Blob); err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+
+	now := time.Now().UTC()
+	cmd := fsm.CreateJob{
+		JobID:       requests.NewID(now),
+		At:          now,
+		MaxAttempts: p.MaxAttempts,
+		Request:     fsm.PayloadRef{SHA256: p.SHA256, Size: p.Size},
+	}
+	if key != "" {
+		cmd.IdempotencyKey = key
+		cmd.Fingerprint = p.Fingerprint
+	}
+	res, err := a.node.Propose(cmd, a.opt.Timeout)
 	switch {
 	case err == nil:
-		writeJSON(w, http.StatusAccepted, createResponse{ID: req.ID})
+		code := http.StatusAccepted
+		if !res.Created {
+			code = http.StatusOK // replay de una Idempotency-Key existente (D-07)
+		}
+		writeJSON(w, code, CreateResponse{ID: res.JobID, Created: res.Created})
 	case errors.Is(err, ErrNotLeader):
-		a.forward(w, r, body)
+		a.forward(w, r, http.MethodPost, "/api/v1/requests", raw)
 	case errors.Is(err, ErrUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "sin quórum o sin líder")
-	case errors.Is(err, fsm.ErrJobExists):
-		writeError(w, http.StatusConflict, "el trabajo ya existe")
+	case errors.Is(err, fsm.ErrIdempotencyConflict):
+		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, fsm.ErrInvalidCommand):
+		writeError(w, http.StatusBadRequest, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+// replicate envía el blob a los peers y espera a que una mayoría lo tenga. Este
+// nodo cuenta como una réplica, así que basta con la mitad de los peers.
+func (a *API) replicate(ctx context.Context, sha string, blob []byte) error {
+	var peers []string
+	for id, addr := range a.opt.Peers {
+		if id != a.opt.Self {
+			peers = append(peers, addr)
+		}
+	}
+	need := len(a.opt.Peers)/2 + 1 - 1
+	if need <= 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.opt.Timeout)
+	defer cancel()
+
+	ch := make(chan error, len(peers))
+	for _, addr := range peers {
+		go func(addr string) { ch <- a.sendBlob(ctx, addr, sha, blob) }(addr)
+	}
+	acks := 0
+	for range peers {
+		if err := <-ch; err == nil {
+			acks++
+			if acks >= need {
+				return nil
+			}
+		}
+	}
+	return errNoReplicationQuorum
+}
+
+func (a *API) sendBlob(ctx context.Context, addr, sha string, blob []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://"+addr+"/internal/blobs/"+sha, bytes.NewReader(blob))
+	if err != nil {
+		return err
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("peer %s respondió %d", addr, resp.StatusCode)
+	}
+	return nil
+}
+
+// receiveBlob guarda un blob enviado por otro nodo, tras verificar su checksum.
+func (a *API) receiveBlob(w http.ResponseWriter, r *http.Request) {
+	sha := r.PathValue("sha")
+	if !storage.ValidSHA(sha) {
+		writeError(w, http.StatusBadRequest, "SHA-256 inválido")
+		return
+	}
+	// El envelope codifica el payload en base64: su tamaño puede ser mayor que MaxBody.
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2*a.opt.MaxBody+64<<10))
+	if err != nil {
+		writeTooLargeOr(w, err)
+		return
+	}
+	switch err := a.node.Blobs().PutVerified(sha, data); {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, storage.ErrChecksumMismatch):
 		writeError(w, http.StatusBadRequest, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -115,42 +245,103 @@ func (a *API) createJob(w http.ResponseWriter, r *http.Request) {
 
 // forward reenvía la petición al líder conocido (D-02). Un solo salto: si ya
 // viene reenviada o no hay líder, responde 503.
-func (a *API) forward(w http.ResponseWriter, r *http.Request, body []byte) {
+func (a *API) forward(w http.ResponseWriter, r *http.Request, method, path string, body []byte) {
 	if r.Header.Get(hopHeader) != "" {
 		writeError(w, http.StatusServiceUnavailable, "el líder cambió durante el reenvío")
 		return
 	}
 	leader := a.node.LeaderID()
-	addr, ok := a.peers[leader]
+	addr, ok := a.opt.Peers[leader]
 	if leader == "" || !ok {
 		writeError(w, http.StatusServiceUnavailable, "sin líder conocido")
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://"+addr+"/v1/jobs", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(r.Context(), method, "http://"+addr+path, bytes.NewReader(body))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(hopHeader, string(a.self))
+	req.Header.Set(hopHeader, string(a.opt.Self))
+	if key := r.Header.Get("Idempotency-Key"); key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
 	resp, err := a.client.Do(req)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "el líder no responde")
 		return
 	}
 	defer resp.Body.Close()
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)
 	io.Copy(w, resp.Body)
 }
 
-func (a *API) getJob(w http.ResponseWriter, r *http.Request) {
+func (a *API) getRequest(w http.ResponseWriter, r *http.Request) {
 	job, ok := a.node.Machine().Get(r.PathValue("id"))
 	if !ok {
 		writeError(w, http.StatusNotFound, "trabajo no encontrado")
 		return
 	}
-	writeJSON(w, http.StatusOK, job)
+	writeJSON(w, http.StatusOK, JobView{
+		ID:               job.ID,
+		Status:           string(job.Status),
+		Attempts:         job.Attempts,
+		MaxAttempts:      job.MaxAttempts,
+		CreatedAt:        job.CreatedAt,
+		UpdatedAt:        job.UpdatedAt,
+		AvailableAt:      job.AvailableAt,
+		LastError:        job.LastError,
+		ResultStatusCode: job.ResultStatusCode,
+		HasResult:        job.Result != nil,
+	})
+}
+
+func (a *API) getResult(w http.ResponseWriter, r *http.Request) {
+	job, ok := a.node.Machine().Get(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "trabajo no encontrado")
+		return
+	}
+	if job.Result == nil {
+		writeError(w, http.StatusNotFound, "el trabajo aún no tiene resultado")
+		return
+	}
+	data, err := a.node.Blobs().Get(job.Result.SHA256)
+	if errors.Is(err, storage.ErrBlobNotFound) {
+		writeError(w, http.StatusServiceUnavailable, "resultado no disponible en este nodo")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Result-Status", strconv.Itoa(job.ResultStatusCode))
+	w.Write(data)
+}
+
+func (a *API) cancelRequest(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !a.node.IsLeader() {
+		a.forward(w, r, http.MethodPost, "/api/v1/requests/"+url.PathEscape(id)+"/cancel", nil)
+		return
+	}
+	_, err := a.node.Propose(fsm.CancelJob{JobID: id, At: time.Now().UTC()}, a.opt.Timeout)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusAccepted, map[string]string{"id": id, "status": string(fsm.StatusCancelled)})
+	case errors.Is(err, fsm.ErrNotFound):
+		writeError(w, http.StatusNotFound, "trabajo no encontrado")
+	case errors.Is(err, fsm.ErrInvalidTransition):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrNotLeader):
+		a.forward(w, r, http.MethodPost, "/api/v1/requests/"+url.PathEscape(id)+"/cancel", nil)
+	case errors.Is(err, ErrUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "sin quórum o sin líder")
+	default:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	}
 }
 
 func (a *API) status(w http.ResponseWriter, r *http.Request) {
@@ -165,13 +356,23 @@ func (a *API) status(w http.ResponseWriter, r *http.Request) {
 		role = "leader"
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		Self:   string(a.self),
+		Self:   string(a.opt.Self),
 		Role:   role,
 		Leader: string(a.node.LeaderID()),
 		Jobs:   a.node.Machine().Len(),
 		Digest: hex.EncodeToString(sum[:]),
 		Raft:   a.node.Stats(),
 	})
+}
+
+// writeTooLargeOr responde 413 si el error es de tamaño, o 400 en otro caso.
+func writeTooLargeOr(w http.ResponseWriter, err error) {
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		writeError(w, http.StatusRequestEntityTooLarge, "cuerpo demasiado grande")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "cuerpo ilegible")
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

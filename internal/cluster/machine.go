@@ -2,8 +2,10 @@ package cluster
 
 import (
 	"io"
+	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/hashicorp/raft"
 	"github.com/onnasoft/dispatch/internal/fsm"
@@ -91,6 +93,60 @@ func (m *Machine) Len() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.state.Len()
+}
+
+// Claimable devuelve hasta limit trabajos pendientes, disponibles en at y con
+// intentos restantes, ordenados por disponibilidad. Es una lectura local: el
+// comando ClaimJob puede rechazarlo si otro nodo lo reclamó antes.
+func (m *Machine) Claimable(at time.Time, limit int) []fsm.Job {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []fsm.Job
+	for _, j := range m.state.List() {
+		if j.Status == fsm.StatusPending && !at.Before(j.AvailableAt) && j.Attempts < j.MaxAttempts {
+			out = append(out, j)
+		}
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].AvailableAt.Before(out[b].AvailableAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// Expired devuelve los trabajos en proceso cuyo lease ya venció en at.
+func (m *Machine) Expired(at time.Time) []fsm.Job {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []fsm.Job
+	for _, j := range m.state.List() {
+		if j.Status == fsm.StatusProcessing && j.Lease != nil && !at.Before(j.Lease.ExpiresAt) {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
+// ReferencedBlobs devuelve los SHA-256 que referencian algún trabajo, como
+// petición o como resultado.
+func (m *Machine) ReferencedBlobs() map[string]bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	refs := map[string]bool{}
+	for _, j := range m.state.List() {
+		refs[j.Request.SHA256] = true
+		if j.Result != nil {
+			refs[j.Result.SHA256] = true
+		}
+	}
+	return refs
+}
+
+// List devuelve copias de todos los trabajos, ordenadas por ID.
+func (m *Machine) List() []fsm.Job {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.state.List()
 }
 
 // Restores cuenta cuántas veces se ha restaurado un snapshot en este nodo.

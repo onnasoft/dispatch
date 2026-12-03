@@ -597,17 +597,24 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 ### Fase 4 — Integración de trabajos
 
-- [ ] Endpoint `POST /api/v1/requests` con validación.
-- [ ] Protocolo de payloads (sección 7): escritura local, replicación a mayoría, verificación de checksum.
-- [ ] `CreateJob` con ID generado por el receptor.
-- [ ] `Idempotency-Key` y purga de claves a las 24 h mediante comando.
-- [ ] Bucle de reclamación: `ClaimJob`, `RenewLease` periódico y `ExpireLease` de leases vencidos.
-- [ ] Endpoints de consulta de estado, resultado y cancelación.
-- [ ] Huella canónica de la petición (método, URL, headers, cuerpo y opciones) para `CreateJob`.
-- [ ] Cálculo del backoff de `RetryJob` y `ExpireLease` en el proponente, con jitter.
-- [ ] Recolección de blobs huérfanos tras el periodo de gracia.
+- [x] Endpoint `POST /api/v1/requests` con validación. `requests.Parse` rechaza campos desconocidos, métodos y esquemas no permitidos, cabeceras prohibidas y cuerpos grandes (`413`). Cubierto por `TestCreateRequestValidationErrors`.
+- [x] Protocolo de payloads (sección 7): escritura local con fsync, replicación a mayoría vía `PUT /internal/blobs/{sha}` y verificación de checksum. El `202` sale solo después de confirmar `CreateJob`. Cubierto por `TestCreateRequestReturns202AndReplicatesPayload` y `TestNoQuorumReturns503AndOrphanBlobIsCollected`.
+- [x] `CreateJob` con ID generado por el receptor (UUIDv7, `requests.NewID`).
+- [x] `Idempotency-Key` con replay (`200`) y conflicto (`409`), y purga de claves a las 24 h mediante el comando `PurgeKeys`, que el líder propone periódicamente.
+- [x] Bucle de reclamación: `ClaimJob` con generación, `RenewLease` cada tercio del lease y `ExpireLease` de leases vencidos con backoff calculado en el proponente. Cubierto por `TestEachJobIsClaimedOnceAndCompletes` y `TestAbandonedJobIsReclaimedAfterLeaseExpiry`.
+- [x] Endpoints de estado (`GET /api/v1/requests/{id}`), resultado (`.../result`) y cancelación (`POST .../cancel`).
+- [x] Huella canónica de la petición (método, URL, cabeceras, cuerpo y opciones) para `CreateJob`. Independiente del orden y la capitalización de cabeceras.
+- [x] Cálculo del backoff de `RetryJob` y `ExpireLease` en el proponente, con full jitter. Cubierto por `TestBackoffStaysWithinBoundsAndGrows`.
+- [x] Recolección de blobs huérfanos tras el periodo de gracia (1 h por defecto), solo los que no referencia ningún trabajo.
 
-**Criterio:** un trabajo nunca es reclamado por dos workers con la misma generación. Un `202` corresponde a un trabajo que sobrevive a la caída del nodo que lo recibió. Una escritura sin quórum no deja trabajos sin referencia tras la limpieza.
+**Límites reconocidos (se cierran en la Fase 5 o después):**
+
+- **No hay ejecución HTTP real.** El `Executor` se inyecta. Las pruebas usan ejecutores falsos. La Fase 5 aporta el cliente HTTP, SSRF (D-11) y la clasificación de errores (D-08).
+- **Solo el líder reclama.** Un worker de un follower recibe `ErrNotLeader` y no ejecuta nada. Tras una caída del líder no se ejecuta nada hasta que se elige otro. Repartir la ejecución entre followers exige reenviar los comandos de los workers.
+- **Los resultados no se replican por el protocolo de peers.** `GET .../result` responde `503` si el blob del resultado no está en el nodo que atiende la petición. Falta el fetch de blobs desde peers.
+- **Los blobs solo se replican al escribir la petición.** Los blobs de resultado se guardan en el nodo que ejecutó el trabajo.
+
+**Criterio:** un trabajo nunca es reclamado por dos workers con la misma generación: `TestEachJobIsClaimedOnceAndCompletes` comprueba que cada trabajo tiene un único intento de generación 1 con tres workers activos. Un `202` corresponde a un trabajo que sobrevive a la caída del nodo receptor: `TestProcessesFormClusterForwardAndSurviveCrashes` mata con SIGKILL al líder tras confirmar el `202` y comprueba que el trabajo existe en los supervivientes. Una escritura sin quórum no deja trabajos sin referencia tras la limpieza: `TestNoQuorumReturns503AndOrphanBlobIsCollected`.
 
 ### Fase 5 — Ejecución HTTP
 

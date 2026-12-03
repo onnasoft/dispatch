@@ -3,6 +3,7 @@ package cluster
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -15,6 +16,9 @@ import (
 // confirmarse después. El resultado es indeterminado, no fallido. Por eso los
 // clientes deben reintentar con Idempotency-Key (D-07).
 var ErrUnavailable = errors.New("cluster: sin líder o sin quórum")
+
+// ErrNotLeader es el centinela de NotLeaderError.
+var ErrNotLeader = errors.New("cluster: el nodo no es el líder")
 
 // NotLeaderError indica que este nodo no es el líder. Lleva la dirección del
 // líder conocido, para reenviar la operación (D-02).
@@ -29,8 +33,51 @@ func (e *NotLeaderError) Error() string {
 // Is permite comprobar errors.Is(err, ErrNotLeader) sin conocer el tipo.
 func (e *NotLeaderError) Is(target error) bool { return target == ErrNotLeader }
 
-// ErrNotLeader es el centinela de NotLeaderError.
-var ErrNotLeader = errors.New("cluster: el nodo no es el líder")
+// Timing agrupa los intervalos de mantenimiento y de reintento. El cero se
+// sustituye por el valor de DefaultTiming.
+type Timing struct {
+	Maintenance time.Duration // período del sweeper del líder (leases vencidos, purga)
+	PurgeEvery  time.Duration // cada cuánto se purgan las claves de idempotencia
+	GCEvery     time.Duration // cada cuánto se recolectan blobs huérfanos
+	Grace       time.Duration // periodo de gracia antes de borrar un blob sin referencia
+	BackoffBase time.Duration // primer retardo de RetryJob y ExpireLease
+	BackoffMax  time.Duration // tope del retardo
+}
+
+// DefaultTiming devuelve los valores de producción (README, secciones 7 y 8).
+func DefaultTiming() Timing {
+	return Timing{
+		Maintenance: time.Second,
+		PurgeEvery:  time.Minute,
+		GCEvery:     10 * time.Minute,
+		Grace:       time.Hour,
+		BackoffBase: time.Second,
+		BackoffMax:  time.Minute,
+	}
+}
+
+func (t Timing) withDefaults() Timing {
+	d := DefaultTiming()
+	if t.Maintenance == 0 {
+		t.Maintenance = d.Maintenance
+	}
+	if t.PurgeEvery == 0 {
+		t.PurgeEvery = d.PurgeEvery
+	}
+	if t.GCEvery == 0 {
+		t.GCEvery = d.GCEvery
+	}
+	if t.Grace == 0 {
+		t.Grace = d.Grace
+	}
+	if t.BackoffBase == 0 {
+		t.BackoffBase = d.BackoffBase
+	}
+	if t.BackoffMax == 0 {
+		t.BackoffMax = d.BackoffMax
+	}
+	return t
+}
 
 // Options configura un nodo.
 type Options struct {
@@ -40,18 +87,27 @@ type Options struct {
 	// Tune permite ajustar la configuración de raft (tiempos, snapshots, log).
 	// Puede ser nil.
 	Tune func(*raft.Config)
+	// Timing ajusta el mantenimiento y los reintentos. Los ceros usan valores de producción.
+	Timing Timing
 }
 
-// Node es un miembro del cluster: raft, la FSM y el almacenamiento durable.
+// Node es un miembro del cluster: raft, la FSM, el almacenamiento durable y los
+// procesos de mantenimiento y de ejecución.
 type Node struct {
+	id      raft.ServerID
 	r       *raft.Raft
 	machine *Machine
 	dir     *storage.Dir
+	timing  Timing
 
 	// flush avisa al propagador de que hay escrituras confirmadas pendientes de
-	// propagar a los followers. done para el propagador al cerrar.
+	// propagar a los followers. done para los procesos de fondo al cerrar.
 	flush chan struct{}
 	done  chan struct{}
+	wg    sync.WaitGroup
+
+	mu      sync.Mutex
+	workers []*Worker
 }
 
 // Open arranca un nodo sobre su directorio de datos. Si el directorio ya tiene
@@ -72,8 +128,18 @@ func Open(opt Options) (*Node, error) {
 		dir.Close()
 		return nil, err
 	}
-	n := &Node{r: r, machine: m, dir: dir, flush: make(chan struct{}, 1), done: make(chan struct{})}
+	n := &Node{
+		id:      opt.ID,
+		r:       r,
+		machine: m,
+		dir:     dir,
+		timing:  opt.Timing.withDefaults(),
+		flush:   make(chan struct{}, 1),
+		done:    make(chan struct{}),
+	}
+	n.wg.Add(2)
 	go n.propagate()
+	go n.maintain()
 	return n, nil
 }
 
@@ -86,6 +152,7 @@ func Open(opt Options) (*Node, error) {
 // actualizado. El barrier no dispara otro barrier, así que no hay bucle.
 // Varias escrituras seguidas comparten barrier.
 func (n *Node) propagate() {
+	defer n.wg.Done()
 	for {
 		select {
 		case <-n.done:
@@ -104,6 +171,57 @@ func (n *Node) scheduleFlush() {
 	case n.flush <- struct{}{}:
 	default: // ya hay un barrier pendiente que cubre esta escritura
 	}
+}
+
+// maintain ejecuta el mantenimiento. Solo el líder expira leases y purga claves,
+// porque son comandos de Raft. Todos los nodos recolectan sus blobs huérfanos.
+func (n *Node) maintain() {
+	defer n.wg.Done()
+	tick := time.NewTicker(n.timing.Maintenance)
+	defer tick.Stop()
+	lastPurge := time.Now()
+	lastGC := time.Now()
+	for {
+		select {
+		case <-n.done:
+			return
+		case <-tick.C:
+		}
+		now := time.Now().UTC()
+		if n.IsLeader() {
+			n.expireLeases(now)
+			if now.Sub(lastPurge) >= n.timing.PurgeEvery {
+				n.propose(fsm.PurgeKeys{At: now})
+				lastPurge = now
+			}
+		}
+		if now.Sub(lastGC) >= n.timing.GCEvery {
+			n.gcBlobs(now)
+			lastGC = now
+		}
+	}
+}
+
+// expireLeases propone ExpireLease para cada lease vencido. El nuevo instante de
+// disponibilidad usa backoff con jitter, calculado aquí y no en la FSM.
+func (n *Node) expireLeases(now time.Time) {
+	for _, j := range n.machine.Expired(now) {
+		avail := now.Add(Backoff(j.Attempts, n.timing.BackoffBase, n.timing.BackoffMax))
+		n.propose(fsm.ExpireLease{JobID: j.ID, Generation: j.Lease.Generation, At: now, AvailableAt: avail})
+	}
+}
+
+// gcBlobs elimina los blobs sin referencia cuya última modificación es anterior
+// al periodo de gracia.
+func (n *Node) gcBlobs(now time.Time) {
+	refs := n.machine.ReferencedBlobs()
+	n.dir.Blobs.GC(func(sha string) bool { return refs[sha] }, now.Add(-n.timing.Grace))
+}
+
+// propose es para comandos de mantenimiento: ignora errores transitorios, que se
+// reintentan en el siguiente ciclo.
+func (n *Node) propose(cmd fsm.Command) {
+	n.Propose(cmd, 2*time.Second)
 }
 
 // Bootstrap forma el cluster inicial con los servidores dados. Solo se llama
@@ -162,6 +280,12 @@ func (n *Node) mapErr(err error) error {
 	return err
 }
 
+// ID devuelve el identificador de este nodo.
+func (n *Node) ID() raft.ServerID { return n.id }
+
+// Blobs devuelve el almacén de payloads de este nodo.
+func (n *Node) Blobs() *storage.Blobs { return n.dir.Blobs }
+
 // Leader devuelve la dirección del líder conocido, o vacío si no hay.
 func (n *Node) Leader() raft.ServerAddress { return n.r.Leader() }
 
@@ -180,9 +304,23 @@ func (n *Node) IsLeader() bool { return n.r.State() == raft.Leader }
 // Machine devuelve la FSM del nodo, para lecturas locales.
 func (n *Node) Machine() *Machine { return n.machine }
 
-// Close detiene raft y cierra el almacenamiento.
+// addWorker registra un worker para pararlo al cerrar el nodo.
+func (n *Node) addWorker(w *Worker) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.workers = append(n.workers, w)
+}
+
+// Close para los workers, los procesos de fondo y raft, y cierra el almacenamiento.
 func (n *Node) Close() error {
+	n.mu.Lock()
+	for _, w := range n.workers {
+		w.Stop()
+	}
+	n.mu.Unlock()
+
 	close(n.done)
+	n.wg.Wait()
 	if err := n.r.Shutdown().Error(); err != nil {
 		return err
 	}

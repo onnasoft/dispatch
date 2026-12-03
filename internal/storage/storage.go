@@ -11,11 +11,12 @@ import (
 // SnapshotsRetain es el número de snapshots que se conservan en disco.
 const SnapshotsRetain = 2
 
-// Dir es el directorio de datos de un nodo: raft.db (log y estado estable) y
-// snapshots/ (snapshots con CRC64 de raft).
+// Dir es el directorio de datos de un nodo: raft.db (log y estado estable),
+// snapshots/ (snapshots con CRC64 de raft) y blobs/ (payloads por SHA-256).
 type Dir struct {
 	Logs      *Logs
 	Snapshots raft.SnapshotStore
+	Blobs     *Blobs
 }
 
 // Open abre o crea el directorio de datos.
@@ -33,7 +34,12 @@ func Open(dir string) (*Dir, error) {
 		logs.Close()
 		return nil, err
 	}
-	return &Dir{Logs: logs, Snapshots: snaps}, nil
+	blobs, err := OpenBlobs(filepath.Join(dir, "blobs"))
+	if err != nil {
+		logs.Close()
+		return nil, err
+	}
+	return &Dir{Logs: logs, Snapshots: snaps, Blobs: blobs}, nil
 }
 
 // Close cierra el log. Los snapshots no requieren cierre.

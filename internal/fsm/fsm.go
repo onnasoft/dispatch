@@ -3,6 +3,7 @@ package fsm
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -19,10 +20,14 @@ var (
 	ErrIdempotencyConflict = errors.New("Idempotency-Key reutilizada con una petición distinta")
 )
 
+// IdempotencyRetention es el tiempo que una Idempotency-Key permanece reservada (D-07).
+const IdempotencyRetention = 24 * time.Hour
+
 // ApplyResult describe el efecto de un comando.
 type ApplyResult struct {
-	JobID   string
-	Created bool // false si CreateJob reutilizó una Idempotency-Key existente (D-07)
+	JobID      string
+	Created    bool   // false si CreateJob reutilizó una Idempotency-Key existente (D-07)
+	Generation uint64 // generación concedida por ClaimJob (fencing token)
 }
 
 // keyEntry asocia una clave de idempotencia con su trabajo y la huella de la petición original.
@@ -65,7 +70,10 @@ func (s *State) Apply(cmd Command) (ApplyResult, error) {
 	case CreateJob:
 		return s.createJob(c)
 	case ClaimJob:
-		return ApplyResult{JobID: c.JobID}, s.claim(c)
+		if err := s.claim(c); err != nil {
+			return ApplyResult{JobID: c.JobID}, err
+		}
+		return ApplyResult{JobID: c.JobID, Generation: s.jobs[c.JobID].Generation}, nil
 	case RenewLease:
 		return ApplyResult{JobID: c.JobID}, s.renew(c)
 	case ExpireLease:
@@ -78,6 +86,8 @@ func (s *State) Apply(cmd Command) (ApplyResult, error) {
 		return ApplyResult{JobID: c.JobID}, s.fail(c)
 	case CancelJob:
 		return ApplyResult{JobID: c.JobID}, s.cancel(c)
+	case PurgeKeys:
+		return ApplyResult{}, s.purgeKeys(c)
 	default:
 		return ApplyResult{}, fmt.Errorf("%w: tipo %T", ErrInvalidCommand, cmd)
 	}
@@ -266,6 +276,19 @@ func (s *State) fail(c FailJob) error {
 	return nil
 }
 
+func (s *State) purgeKeys(c PurgeKeys) error {
+	if c.At.IsZero() {
+		return fmt.Errorf("%w: PurgeKeys", ErrInvalidCommand)
+	}
+	cutoff := c.At.Add(-IdempotencyRetention)
+	for key, e := range s.keys {
+		if j, ok := s.jobs[e.JobID]; ok && j.CreatedAt.Before(cutoff) {
+			delete(s.keys, key)
+		}
+	}
+	return nil
+}
+
 func (s *State) cancel(c CancelJob) error {
 	if c.JobID == "" || c.At.IsZero() {
 		return fmt.Errorf("%w: CancelJob", ErrInvalidCommand)
@@ -434,4 +457,18 @@ func cloneJob(j *Job) Job {
 	}
 	cp.History = append([]Attempt(nil), j.History...)
 	return cp
+}
+
+// List devuelve copias de todos los trabajos, ordenadas por ID.
+func (s *State) List() []Job {
+	ids := make([]string, 0, len(s.jobs))
+	for id := range s.jobs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]Job, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, cloneJob(s.jobs[id]))
+	}
+	return out
 }

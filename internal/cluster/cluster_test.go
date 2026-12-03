@@ -16,13 +16,14 @@ import (
 // harness es un cluster de nodos en el mismo proceso, unidos por transporte en
 // memoria. Permite parar nodos, reiniciarlos y cortar enlaces.
 type harness struct {
-	t     *testing.T
-	ids   []raft.ServerID
-	addr  map[raft.ServerID]raft.ServerAddress
-	dirs  map[raft.ServerID]string
-	trans map[raft.ServerID]*raft.InmemTransport
-	nodes map[raft.ServerID]*Node // nil si está parado
-	tune  func(*raft.Config)
+	t      *testing.T
+	ids    []raft.ServerID
+	addr   map[raft.ServerID]raft.ServerAddress
+	dirs   map[raft.ServerID]string
+	trans  map[raft.ServerID]*raft.InmemTransport
+	nodes  map[raft.ServerID]*Node // nil si está parado
+	tune   func(*raft.Config)
+	timing Timing // tiempos de mantenimiento; cero = producción
 }
 
 // fastTune acorta los tiempos de raft para que las pruebas sean rápidas.
@@ -80,7 +81,7 @@ func (h *harness) start(id raft.ServerID) {
 		tr.Connect(h.addr[other], h.trans[other])
 		h.trans[other].Connect(h.addr[id], tr)
 	}
-	n, err := Open(Options{ID: id, DataDir: h.dirs[id], Transport: tr, Tune: h.tune})
+	n, err := Open(Options{ID: id, DataDir: h.dirs[id], Transport: tr, Tune: h.tune, Timing: h.timing})
 	if err != nil {
 		h.t.Fatalf("Open(%s): %v", id, err)
 	}
