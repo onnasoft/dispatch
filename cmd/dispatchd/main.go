@@ -8,6 +8,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -90,6 +92,7 @@ func main() {
 		Transport: trans,
 		Timing:    cluster.Timing{Drain: *drain},
 		Sealer:    sealer,
+		Logger:    slog.New(slog.NewJSONHandler(os.Stderr, nil)),
 		Tune: func(cfg *raft.Config) {
 			cfg.HeartbeatTimeout = *heartbeat
 			cfg.ElectionTimeout = *heartbeat
@@ -128,6 +131,14 @@ func main() {
 		Handler:           api.Handler(),
 		TLSConfig:         serverTLS,
 		ReadHeaderTimeout: 5 * time.Second,
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			switch st {
+			case http.StateNew:
+				node.Metrics().ActiveConns.Inc()
+			case http.StateClosed, http.StateHijacked:
+				node.Metrics().ActiveConns.Dec()
+			}
+		},
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

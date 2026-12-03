@@ -276,48 +276,42 @@ Si el cliente envía `Idempotency-Key`, un reintento de creación devuelve el mi
 
 ## 9. API v1
 
+El contrato completo está en [`docs/openapi.yaml`](docs/openapi.yaml). Lo que sigue es el resumen; si algo no coincide, manda el código y el OpenAPI.
+
+Todo va por HTTPS. La API de clientes no tiene autenticación todavía (decisión temporal, sección 11).
+
 ### Crear trabajo
 
-`POST /api/v1/requests`
-
-Headers opcionales: `Idempotency-Key: <texto>`.
+`POST /api/v1/requests`, con cabecera opcional `Idempotency-Key` (máximo 255 caracteres).
 
 ```json
 {
-  "url": "https://example.com/documentation",
   "method": "GET",
+  "url": "https://example.com/documentation",
   "headers": { "Accept": "text/html" },
-  "body": null,
-  "timeout": 30000,
-  "max_retries": 3,
-  "retry_unsafe": false
+  "body": "",
+  "options": { "max_attempts": 3, "retry_unsafe": false }
 }
 ```
 
-Respuesta:
+Los campos desconocidos se rechazan. `max_attempts` va de 1 a 10 (por defecto 3). `retry_unsafe` permite reintentar POST y PATCH tras un timeout, aunque pueda duplicar efectos en el destino.
 
-```http
-HTTP/1.1 202 Accepted
-Content-Type: application/json
-Location: /api/v1/requests/request_123
-```
+Respuesta `202` (o `200` si es replay de una `Idempotency-Key`):
 
 ```json
-{
-  "id": "request_123",
-  "status": "pending",
-  "status_url": "/api/v1/requests/request_123"
-}
+{ "id": "0198...", "created": true }
 ```
 
 | Código | Cuándo |
 |---|---|
-| `202` | Trabajo persistido y confirmado. |
-| `400` | Validación fallida (esquema, URL, protocolo, tamaño). |
-| `503` | Sin quórum o sin líder. Reintentable. |
-| `409` | `Idempotency-Key` ya usada con otra petición (huella distinta). |
+| `202` | Trabajo persistido y confirmado. El `202` sale después del commit de Raft y de la replicación del payload. |
+| `200` | Replay de una `Idempotency-Key` con la misma petición. No crea otro trabajo. |
+| `400` | Validación fallida. La respuesta incluye `field`, el campo que la causó. |
+| `409` | La `Idempotency-Key` ya se usó con otra petición. |
+| `413` | Petición demasiado grande. |
+| `503` | Sin quórum, sin líder o cola llena. Con cola llena incluye `Retry-After: 1`. |
 
-El `202` solo se devuelve después del commit de Raft y de la replicación del payload.
+Si el nodo que recibe la petición no es el líder, la reenvía. Un solo salto.
 
 ### Consultar estado
 
@@ -325,32 +319,44 @@ El `202` solo se devuelve después del commit de Raft y de la replicación del p
 
 ```json
 {
-  "id": "request_123",
+  "id": "0198...",
   "status": "completed",
   "attempts": 1,
-  "status_code": 200,
+  "max_attempts": 3,
   "created_at": "2026-12-02T15:00:00Z",
-  "completed_at": "2026-12-02T15:00:02Z"
+  "updated_at": "2026-12-02T15:00:02Z",
+  "available_at": "2026-12-02T15:00:00Z",
+  "last_error": "",
+  "result_status_code": 200,
+  "has_result": true
 }
 ```
+
+Los estados son `pending`, `processing`, `completed`, `failed` y `cancelled`.
 
 ### Consultar resultado
 
 `GET /api/v1/requests/{id}/result`
 
-Devuelve la respuesta remota almacenada: código de estado, headers, cuerpo, duración total y número de intentos. Responde `404` si el trabajo no existe y `409` si aún no tiene resultado.
+Devuelve el cuerpo crudo de la respuesta remota, con el código HTTP remoto en la cabecera `X-Result-Status`. Responde `404` si el trabajo no existe o aún no tiene resultado. Si el nodo no tiene el blob, lo pide a sus peers. Si nadie lo tiene, responde `503`.
 
 ### Cancelar
 
 `POST /api/v1/requests/{id}/cancel`
 
-Cancela un trabajo `pending` o `processing`. Si ya es terminal, responde `409`.
+Cancela un trabajo `pending` o `processing`. Responde `202` con `{ "id", "status": "cancelled" }`. Si el trabajo ya es terminal, responde `409`.
 
 ### Métricas
 
-`GET /metrics` (formato Prometheus).
+`GET /metrics` (formato Prometheus). **Requiere certificado de nodo** (mTLS). Sin él responde `401`. Las métricas y su significado están en la sección 13.
 
-Las rutas de administración del cluster (alta y baja de nodos) no forman parte de la primera versión.
+### Endpoints internos
+
+`/internal/blobs/{sha}` (GET y PUT), `/internal/keyring` y `/internal/status`. Solo para los peers, con certificado de nodo. Están en el OpenAPI.
+
+### Administración del cluster
+
+La alta y baja de nodos existen a nivel de Raft (`Node.AddVoter` y `Node.RemoveVoter`, probados en proceso). **No hay rutas HTTP para ellas.** Cambiar los miembros exige también actualizar `-peers` en todos los nodos, porque la dirección HTTP de cada miembro es configuración estática.
 
 ## 10. Ejecución HTTP
 
@@ -755,16 +761,16 @@ El atraso **no se reproduce** ni con transporte en memoria ni con TCP real. Por 
 
 ### Fase 6 — Operación del cluster
 
-- [ ] Métricas Prometheus de la sección 13.
-- [ ] Logs estructurados con ID, intento, generación y nodo.
+- [x] Métricas Prometheus de la sección 13, en `GET /metrics` con certificado de nodo. Contadores locales al nodo desde su arranque; gauges de estado calculados en cada consulta. Etiquetas fijas: la ruta es la plantilla del mux, nunca la URL real ni un ID. Cubierto por `TestMetricsReflectAcceptedJobsAndStayLowCardinality` y `TestMetricsAndLogsFollowTheJob`.
+- [x] Logs estructurados (JSON con `log/slog`). Cada línea de ciclo de vida lleva `job_id`, `attempt`, `generation` y `node`: `trabajo completado`, `trabajo fallido`, `reintento programado`, `lease perdido`. Sin cabeceras ni cuerpos.
 - [x] Apagado ordenado. `Close` deja de reclamar, espera hasta `-drain` (10 s por defecto) a los trabajos en curso, que siguen renovando su lease y pueden completarse, y después para raft. Los que no terminan a tiempo se abandonan sin reportar: su lease vence y otro nodo los reintenta. Esto es un límite: la recuperación tarda lo que dure el lease (30 s por defecto), no es inmediata. Cubierto por `TestCloseDrainsInFlightJob` y `TestCloseAbandonsJobsAfterDrainTimeout`. `Abort` es la caída abrupta, que usan las pruebas de failover.
-- [ ] Alta y baja de nodos mediante reconfiguración de Raft.
+- [~] Alta y baja de nodos. **Implementado a nivel de Raft**: `Node.AddVoter`, `Node.RemoveVoter` y `Node.Members`. Probado en proceso: tras quitar un votante, el quórum se recalcula sobre los restantes, y con un solo votante vivo no se confirma nada (`TestRemoveVoterShrinksQuorum`, `TestJoinAddsVoters`). **Límites:** no hay rutas HTTP de administración (sección 9), y la dirección HTTP de cada miembro es configuración estática (`-peers`), así que cambiar los miembros exige actualizar `-peers` en todos los nodos.
 - [x] TLS entre nodos (mTLS, TLS 1.3) y certificados de nodo emitidos por la CA. Cubierto por `TestRaftOverMTLSReplicates`, `TestInternalRoutesRequireNodeCertificate` y las pruebas de procesos.
+- [x] Procedimiento de backup y restauración del estado (`storage.Backup`, `storage.Restore`). La copia exige el nodo parado: un `flock` de bbolt lo comprueba y se niega si el nodo está en marcha. El keyring de cifrado no va en la copia: es un fichero aparte que hay que guardar por separado, porque sin él los blobs no se leen. Cubierto por `TestBackupAndRestoreKeepState`.
+- [~] Pruebas de caos. **Cubierto:** reinicios aleatorios de un nodo, con escrituras antes, durante y después. Ningún trabajo confirmado se pierde, todos los nodos convergen al mismo estado y se cumplen los invariantes de la FSM (`TestChaosAcknowledgedJobsSurviveRestarts`; 20 ejecuciones con semillas distintas sin fallo). **Pendiente:** latencia inyectada, particiones prolongadas y caídas simultáneas de dos nodos.
+- [~] Pruebas de carga frente a la sección 17. Medido en este equipo, con transporte raft en memoria y sin red entre nodos. Ver la sección 17. Pendiente: medir en un despliegue real de tres máquinas.
 - [ ] Autenticación de clientes de la API: pendiente, por decisión del responsable del proyecto.
-- [ ] Procedimientos de backup y restauración del estado.
-- [ ] Pruebas de caos: caídas aleatorias, latencia inyectada, particiones prolongadas.
-- [ ] Pruebas de carga y medición frente a los objetivos de la sección 17.
-- [ ] Documentación OpenAPI de la API.
+- [x] Documentación OpenAPI de la API: `docs/openapi.yaml`. Escrita a partir de los handlers y tipos reales. La sección 9 del README se corrigió para coincidir con el código.
 
 **Criterio:** las pruebas de caos no producen trabajos perdidos confirmados ni generaciones solapadas. Las métricas permiten detectar pérdida de quórum y crecimiento de la cola.
 
@@ -839,6 +845,22 @@ Estos valores son hipótesis de partida, no garantías. Se medirán en la Fase 6
 | Latencia de consulta de estado | p99 < 10 ms |
 | Tiempo desde `pending` hasta `processing` con workers libres | p99 < 1 s |
 | Conexiones TCP nuevas por petición a un mismo host con tráfico sostenido | Cercano a cero |
+
+### Medición de la fase 6 (este equipo)
+
+Prueba `TestLoadAPI` (`DISPATCH_LOAD=1`): cluster de tres nodos con la API HTTPS y mTLS reales, 2000 trabajos, 16 clientes concurrentes, cada uno contra un nodo al azar (los followers reenvían al líder). Transporte raft **en memoria**, sin red entre nodos.
+
+| Medida | Resultado | Objetivo (sección 17) |
+|---|---|---|
+| Latencia de `POST` (`202`), p50 / p95 / p99 | 7,1 ms / 14,9 ms / 22,2 ms | p99 < 50 ms en red local |
+| Latencia de consulta de estado, p50 / p95 / p99 | 0,6 ms / 4,8 ms / 7,9 ms | p99 < 10 ms |
+| Throughput de aceptación | 1756 POST/s | No hay objetivo; se espera que sea bajo, porque el líder serializa |
+| Consultas que devuelven 404 justo tras un `202` | 548 de 2000 (27 %) | Ninguno previsto (ver abajo) |
+
+**Cómo leer estas cifras:**
+
+- Miden el coste de la API, el cifrado HTTPS, la replicación del log y el reenvío entre nodos, en un solo equipo. No miden la red. Con red real, la latencia de quórum sube con el RTT entre nodos. Esa parte queda sin medir.
+- **Lecturas desactualizadas.** Las consultas se sirven desde el nodo que recibe la petición, y un follower puede no haber aplicado aún la entrada recién confirmada. Un cliente que hace `POST` y después `GET` sobre otro nodo puede recibir 404 durante unos milisegundos. Opciones que quedan por decidir: reintentar el 404 durante una ventana corta, o servir las consultas desde el líder, o esperar a un índice mínimo de lectura. Hasta decidirlo, los clientes deben tratar el 404 justo tras el `202` como transitorio.
 
 ### Lo que no se espera
 

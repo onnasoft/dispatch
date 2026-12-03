@@ -78,7 +78,52 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/blobs/{sha}", peerOnly(a.serveBlob))
 	mux.HandleFunc("GET /internal/keyring", peerOnly(a.serveKeyring))
 	mux.HandleFunc("GET /internal/status", peerOnly(a.status))
-	return mux
+	// Métricas: solo para quien tiene certificado de nodo (scrapers incluidos).
+	mux.HandleFunc("GET /metrics", peerOnly(a.node.Metrics().Handler().ServeHTTP))
+	return a.instrument(mux)
+}
+
+// statusRecorder guarda el código y los bytes de la respuesta para las métricas.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if s.status == 0 {
+		s.status = http.StatusOK
+	}
+	n, err := s.ResponseWriter.Write(b)
+	s.bytes += n
+	return n, err
+}
+
+// instrument mide cada petición. La etiqueta de ruta es la plantilla del mux
+// (p. ej. "GET /api/v1/requests/{id}"), nunca la URL real: así el número de
+// series es fijo.
+func (a *API) instrument(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		route := "no_route"
+		if r.Pattern != "" {
+			route = r.Pattern
+		}
+		code := rec.status
+		if code == 0 {
+			code = http.StatusOK
+		}
+		m := a.node.Metrics()
+		m.HTTPDuration.WithLabelValues(route, r.Method, fmt.Sprintf("%dxx", code/100)).Observe(time.Since(start).Seconds())
+		m.HTTPResponseSize.WithLabelValues(route, r.Method).Observe(float64(rec.bytes))
+	})
 }
 
 // peerOnly exige que la conexión tenga un certificado verificado por la CA del
@@ -191,6 +236,8 @@ func (a *API) createRequest(w http.ResponseWriter, r *http.Request) {
 		code := http.StatusAccepted
 		if !res.Created {
 			code = http.StatusOK // replay de una Idempotency-Key existente (D-07)
+		} else {
+			a.node.Metrics().RequestsReceived.Inc()
 		}
 		writeJSON(w, code, CreateResponse{ID: res.JobID, Created: res.Created})
 	case errors.Is(err, ErrNotLeader):

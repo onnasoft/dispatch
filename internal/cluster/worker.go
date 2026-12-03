@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -206,6 +207,8 @@ func (w *Worker) claimOne() (fsm.Job, uint64, func(), bool) {
 			release()
 			continue
 		}
+		w.node.metrics.QueueLatency.Observe(math.Max(0, time.Since(cand.AvailableAt).Seconds()))
+		w.node.log.Debug("trabajo reclamado", "job_id", job.ID, "attempt", job.Attempts, "generation", res.Generation, "worker", w.opt.WorkerID)
 		return job, res.Generation, release, true
 	}
 	return fsm.Job{}, 0, nil, false
@@ -213,6 +216,8 @@ func (w *Worker) claimOne() (fsm.Job, uint64, func(), bool) {
 
 // run ejecuta un trabajo reclamado mientras renueva su lease.
 func (w *Worker) run(job fsm.Job, gen uint64, release func()) {
+	w.node.metrics.ActiveWorkers.Inc()
+	defer w.node.metrics.ActiveWorkers.Dec()
 	defer w.runs.Done()
 	defer func() { <-w.sem }()
 	defer release()
@@ -258,6 +263,7 @@ func (w *Worker) renew(ctx context.Context, cancel context.CancelFunc, id string
 			continue // sin quórum momentáneo: se reintenta antes de que venza el lease
 		}
 		if err != nil {
+			w.node.log.Warn("lease perdido, se cancela la ejecución", "job_id", id, "generation", gen, "error", err)
 			close(lost)
 			cancel()
 			return
@@ -284,6 +290,8 @@ func (w *Worker) finish(job fsm.Job, gen uint64, res Result) {
 			w.finish(job, gen, Result{Err: "no se pudo guardar el resultado: " + err.Error(), Retryable: true})
 			return
 		}
+		w.node.metrics.RequestsCompleted.Inc()
+		w.node.log.Info("trabajo completado", "job_id", job.ID, "attempt", job.Attempts, "generation", gen, "status", res.StatusCode)
 		w.propose(fsm.CompleteJob{
 			JobID:      job.ID,
 			Generation: gen,
@@ -295,6 +303,8 @@ func (w *Worker) finish(job fsm.Job, gen uint64, res Result) {
 	}
 
 	if res.Retryable && job.Attempts < job.MaxAttempts {
+		w.node.metrics.RequestsRetried.Inc()
+		w.node.log.Info("reintento programado", "job_id", job.ID, "attempt", job.Attempts, "generation", gen, "status", res.StatusCode, "error", res.Err)
 		avail := now.Add(Backoff(job.Attempts, w.node.timing.BackoffBase, w.node.timing.BackoffMax))
 		w.propose(fsm.RetryJob{
 			JobID:       job.ID,
@@ -313,6 +323,8 @@ func (w *Worker) finish(job fsm.Job, gen uint64, res Result) {
 			ref = fsm.PayloadRef{SHA256: sha, Size: int64(len(res.Body))}
 		}
 	}
+	w.node.metrics.RequestsFailed.Inc()
+	w.node.log.Info("trabajo fallido", "job_id", job.ID, "attempt", job.Attempts, "generation", gen, "status", res.StatusCode, "error", res.Err)
 	w.propose(fsm.FailJob{
 		JobID:      job.ID,
 		Generation: gen,

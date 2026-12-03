@@ -3,11 +3,13 @@ package cluster
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/hashicorp/raft"
 	"github.com/onnasoft/dispatch/internal/fsm"
+	"github.com/onnasoft/dispatch/internal/metrics"
 	"github.com/onnasoft/dispatch/internal/storage"
 )
 
@@ -96,6 +98,10 @@ type Options struct {
 	Timing Timing
 	// Sealer cifra los blobs en disco. Es obligatorio: no hay modo en claro.
 	Sealer *storage.Sealer
+	// Metrics recibe los contadores del nodo. Nil crea un conjunto propio.
+	Metrics *metrics.Set
+	// Logger recibe los logs estructurados. Nil usa el logger por defecto.
+	Logger *slog.Logger
 }
 
 // Node es un miembro del cluster: raft, la FSM, el almacenamiento durable y los
@@ -107,6 +113,8 @@ type Node struct {
 	dir     *storage.Dir
 	sealer  *storage.Sealer
 	timing  Timing
+	metrics *metrics.Set
+	log     *slog.Logger
 
 	// flush avisa al propagador de que hay escrituras confirmadas pendientes de
 	// propagar a los followers. done para los procesos de fondo al cerrar.
@@ -148,6 +156,8 @@ func Open(opt Options) (*Node, error) {
 		machine: m,
 		dir:     dir,
 		sealer:  opt.Sealer,
+		metrics: opt.Metrics,
+		log:     opt.Logger,
 		timing:  opt.Timing.withDefaults(),
 		flush:   make(chan struct{}, 1),
 		done:    make(chan struct{}),
@@ -155,7 +165,39 @@ func Open(opt Options) (*Node, error) {
 	n.wg.Add(2)
 	go n.propagate()
 	go n.maintain()
+	if n.metrics == nil {
+		n.metrics = metrics.New()
+	}
+	if n.log == nil {
+		n.log = slog.Default()
+	}
+	n.log = n.log.With("node", string(opt.ID))
+	n.metrics.Attach(n)
 	return n, nil
+}
+
+// Metrics devuelve el conjunto de métricas del nodo.
+func (n *Node) Metrics() *metrics.Set { return n.metrics }
+
+// Pending devuelve los trabajos pendientes del estado local. Implementa metrics.State.
+func (n *Node) Pending() int {
+	p, _ := n.machine.Counts()
+	return p
+}
+
+// Processing devuelve los trabajos en proceso del estado local.
+func (n *Node) Processing() int {
+	_, p := n.machine.Counts()
+	return p
+}
+
+// BlobBytes devuelve los bytes de blobs en disco. Si falla la lectura, devuelve -1.
+func (n *Node) BlobBytes() int64 {
+	b, err := n.dir.Blobs.Size()
+	if err != nil {
+		return -1
+	}
+	return b
 }
 
 // propagate hace que los followers apliquen las escrituras confirmadas.
@@ -257,6 +299,22 @@ func (n *Node) AddVoter(id raft.ServerID, addr raft.ServerAddress, timeout time.
 	return n.mapErr(n.r.AddVoter(id, addr, 0, timeout).Error())
 }
 
+// RemoveVoter quita un miembro de la configuración de raft. Solo lo acepta el
+// líder. Tras la baja, el quórum se calcula sobre los miembros restantes: quitar
+// votantes sin cuidado puede dejar al cluster sin quórum.
+func (n *Node) RemoveVoter(id raft.ServerID, timeout time.Duration) error {
+	return n.mapErr(n.r.RemoveServer(id, 0, timeout).Error())
+}
+
+// Members devuelve la configuración de raft actual.
+func (n *Node) Members() ([]raft.Server, error) {
+	f := n.r.GetConfiguration()
+	if err := f.Error(); err != nil {
+		return nil, err
+	}
+	return f.Configuration().Servers, nil
+}
+
 // Propose replica un comando y espera a que se aplique en la FSM del líder.
 // Devuelve ErrUnavailable si no se confirma dentro de timeout, y NotLeaderError
 // si este nodo no es el líder.
@@ -267,6 +325,7 @@ func (n *Node) Propose(cmd fsm.Command, timeout time.Duration) (fsm.ApplyResult,
 	}
 	// raft.Apply solo limita el encolado. Sin quórum, la entrada nunca se
 	// confirma y el future bloquea, así que esperamos aquí con nuestro timeout.
+	start := time.Now()
 	f := n.r.Apply(data, timeout)
 	done := make(chan error, 1)
 	go func() { done <- f.Error() }()
@@ -282,6 +341,7 @@ func (n *Node) Propose(cmd fsm.Command, timeout time.Duration) (fsm.ApplyResult,
 		return fsm.ApplyResult{}, ErrUnavailable
 	}
 	n.scheduleFlush()
+	n.metrics.CommitLatency.Observe(time.Since(start).Seconds())
 	resp, ok := f.Response().(applyResponse)
 	if !ok {
 		return fsm.ApplyResult{}, fmt.Errorf("cluster: respuesta inesperada %T", f.Response())

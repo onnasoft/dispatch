@@ -165,3 +165,25 @@ func (s *machineSnapshot) Persist(sink raft.SnapshotSink) error {
 }
 
 func (s *machineSnapshot) Release() {}
+
+// Counts devuelve cuántos trabajos hay pendientes y en proceso en el estado local.
+func (m *Machine) Counts() (pending, processing int) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, j := range m.state.List() {
+		switch j.Status {
+		case fsm.StatusPending:
+			pending++
+		case fsm.StatusProcessing:
+			processing++
+		}
+	}
+	return pending, processing
+}
+
+// CheckInvariants verifica las propiedades de la FSM sobre el estado local.
+func (m *Machine) CheckInvariants() error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.state.CheckInvariants()
+}

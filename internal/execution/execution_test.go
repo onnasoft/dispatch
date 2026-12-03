@@ -1,9 +1,14 @@
 package execution
 
 import (
+	"bytes"
 	"encoding/json"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,11 +22,18 @@ import (
 // worker con el ejecutor HTTP real.
 func openNode(t *testing.T) *cluster.Node {
 	t.Helper()
+	return openNodeWith(t, nil)
+}
+
+// openNodeWith es openNode con un logger propio, para comprobar los logs.
+func openNodeWith(t *testing.T, logger *slog.Logger) *cluster.Node {
+	t.Helper()
 	addr, tr := raft.NewInmemTransport("")
 	n, err := cluster.Open(cluster.Options{Sealer: testSealer(t),
 		ID:        "n1",
 		DataDir:   t.TempDir(),
 		Transport: tr,
+		Logger:    logger,
 		Tune: func(cfg *raft.Config) {
 			cfg.HeartbeatTimeout = 50 * time.Millisecond
 			cfg.ElectionTimeout = 50 * time.Millisecond
@@ -154,4 +166,59 @@ func TestEndToEndHTTPJobs(t *testing.T) {
 	if j.Status != fsm.StatusFailed || j.Attempts != 3 || len(j.History) != 3 {
 		t.Fatalf("destino caído: intentos %d, historial %d, %+v", j.Attempts, len(j.History), j)
 	}
+}
+
+// TestMetricsAndLogsFollowTheJob: los contadores de completados y fallidos suben,
+// y cada trabajo deja líneas de log con su ID, intento y generación.
+func TestMetricsAndLogsFollowTheJob(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			w.Write([]byte("hecho"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	var logs bytes.Buffer
+	n := openNodeWith(t, slog.New(slog.NewJSONHandler(&logs, nil)))
+	ex := NewExecutor(n.Blobs(), ExecutorOptions{
+		AttemptTimeout: 2 * time.Second,
+		Transport:      TransportOptions{Policy: loopbackOK},
+	})
+	n.StartWorker(ex, cluster.WorkerOptions{Slots: 2, Poll: 10 * time.Millisecond, Timeout: 3 * time.Second})
+
+	mk := func(url string) string {
+		raw, _ := json.Marshal(requests.Input{Method: "GET", URL: url})
+		return string(raw)
+	}
+	okID := encolar(t, n, mk(srv.URL+"/ok"), 3)
+	esperar(t, n, okID)
+	nopeID := encolar(t, n, mk(srv.URL+"/nope"), 3)
+	esperar(t, n, nopeID)
+
+	m := n.Metrics()
+	if got := testutilCounter(t, m.RequestsCompleted); got != 1 {
+		t.Fatalf("completados: %v; se esperaba 1", got)
+	}
+	if got := testutilCounter(t, m.RequestsFailed); got != 1 {
+		t.Fatalf("fallidos: %v; se esperaba 1", got)
+	}
+	out := logs.String()
+	okLine := `"job_id":"` + okID + `"`
+	if !strings.Contains(out, "trabajo completado") || !strings.Contains(out, okLine) {
+		t.Fatalf("falta la línea de log del trabajo completado:\n%s", out)
+	}
+	if !strings.Contains(out, `"node":"n1"`) || !strings.Contains(out, `"generation":`) || !strings.Contains(out, `"attempt":`) {
+		t.Fatalf("las líneas de log no llevan nodo, intento y generación:\n%s", out)
+	}
+	if !strings.Contains(out, "trabajo fallido") || !strings.Contains(out, `"job_id":"`+nopeID+`"`) {
+		t.Fatalf("falta la línea de log del trabajo fallido:\n%s", out)
+	}
+}
+
+// testutilCounter lee el valor de un contador.
+func testutilCounter(t *testing.T, c prometheus.Counter) float64 {
+	t.Helper()
+	return testutil.ToFloat64(c)
 }

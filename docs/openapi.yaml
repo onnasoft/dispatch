@@ -1,0 +1,363 @@
+openapi: 3.0.3
+info:
+  title: Atlas Dispatch API
+  version: v1
+  description: |
+    API de Dispatch. Recibe peticiones HTTP, las persiste con replicación Raft y las
+    ejecuta como peticiones salientes. Todo el tráfico va por HTTPS.
+
+    **Autenticación.** La API de clientes (`/api/v1`) no tiene autenticación todavía;
+    es una decisión temporal del responsable del proyecto: el servicio debe quedar en
+    una red privada. Los endpoints `/internal/*` y `/metrics` exigen certificado de
+    nodo emitido por la CA del cluster (mTLS); sin él responden 401.
+servers:
+  - url: https://{host}:{port}
+    variables:
+      host:
+        default: localhost
+      port:
+        default: "8001"
+paths:
+  /api/v1/requests:
+    post:
+      summary: Crear un trabajo
+      description: |
+        Guarda el payload con fsync, lo replica a una mayoría y confirma el comando en el
+        log. El `202` solo sale después del commit. Si el nodo no es el líder, la petición
+        se reenvía al líder.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Clave de reintento (máximo 255 caracteres). Repetirla con la misma petición devuelve el trabajo existente (200).
+          schema:
+            type: string
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRequest"
+      responses:
+        "202":
+          description: Trabajo persistido y confirmado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateResponse"
+        "200":
+          description: Replay de una Idempotency-Key ya usada con la misma petición.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateResponse"
+        "400":
+          description: Validación fallida. El campo `field` indica cuál.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationError"
+        "409":
+          description: La Idempotency-Key ya se usó con otra petición.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: Petición demasiado grande.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 'Sin quórum, sin líder o cola llena. Si es cola llena, incluye Retry-After: 1.'
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/requests/{id}:
+    parameters:
+      - $ref: "#/components/parameters/JobID"
+    get:
+      summary: Consultar el estado de un trabajo
+      responses:
+        "200":
+          description: Estado del trabajo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JobView"
+        "404":
+          description: Trabajo no encontrado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/requests/{id}/result:
+    parameters:
+      - $ref: "#/components/parameters/JobID"
+    get:
+      summary: Consultar la respuesta remota guardada
+      description: |
+        Devuelve el cuerpo crudo de la respuesta remota. El código HTTP remoto va en la
+        cabecera `X-Result-Status`. Si el nodo no tiene el blob, lo pide a sus peers.
+      responses:
+        "200":
+          description: Cuerpo de la respuesta remota.
+          headers:
+            X-Result-Status:
+              description: Código HTTP de la respuesta remota.
+              schema:
+                type: integer
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: Trabajo no encontrado, o sin resultado todavía.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: El resultado no está en este nodo ni en los peers.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/requests/{id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/JobID"
+    post:
+      summary: Cancelar un trabajo
+      description: Cancela un trabajo `pending` o `processing`. Si ya es terminal, responde 409.
+      responses:
+        "202":
+          description: Trabajo cancelado.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum: [cancelled]
+        "404":
+          description: Trabajo no encontrado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: El trabajo ya es terminal.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: Sin quórum o sin líder.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /metrics:
+    get:
+      summary: Métricas Prometheus de este nodo
+      description: Solo con certificado de nodo (mTLS). Los contadores son locales al nodo y empiezan al arrancar.
+      responses:
+        "200":
+          description: Métricas en formato de texto Prometheus.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          description: Sin certificado de nodo.
+  /internal/blobs/{sha}:
+    parameters:
+      - name: sha
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+    get:
+      summary: Descargar un blob de este nodo (entre peers)
+      description: Solo con certificado de nodo. El receptor verifica el SHA-256 de lo recibido.
+      responses:
+        "200":
+          description: Contenido del blob.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "401":
+          description: Sin certificado de nodo.
+        "404":
+          description: Blob no presente en este nodo.
+    put:
+      summary: Recibir un blob de otro nodo (replicación)
+      description: Solo con certificado de nodo. Se rechaza si el contenido no coincide con el SHA-256.
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "204":
+          description: Blob guardado.
+        "400":
+          description: El SHA-256 no coincide con el contenido.
+        "401":
+          description: Sin certificado de nodo.
+  /internal/keyring:
+    get:
+      summary: Keyring de cifrado de este nodo
+      description: |
+        Solo con certificado de nodo. Lo piden los nodos que han perdido su fichero de
+        claves. Expone las claves de cifrado: su acceso equivale a acceso a los blobs.
+      responses:
+        "200":
+          description: Keyring con sus claves en base64.
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          description: Sin certificado de nodo.
+  /internal/status:
+    get:
+      summary: Estado local del nodo
+      description: Solo con certificado de nodo.
+      responses:
+        "200":
+          description: Estado local y digest del estado replicado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+        "401":
+          description: Sin certificado de nodo.
+components:
+  parameters:
+    JobID:
+      name: id
+      in: path
+      required: true
+      description: Identificador del trabajo (UUIDv7).
+      schema:
+        type: string
+  schemas:
+    CreateRequest:
+      type: object
+      required: [method, url]
+      additionalProperties: false
+      properties:
+        method:
+          type: string
+          enum: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS]
+        url:
+          type: string
+          maxLength: 2048
+          description: Solo http o https, con host y sin credenciales. No puede apuntar a redes privadas, loopback ni metadata cloud.
+        headers:
+          type: object
+          maxProperties: 64
+          additionalProperties:
+            type: string
+            maxLength: 4096
+        body:
+          type: string
+          description: Cuerpo de la petición saliente, como texto.
+        options:
+          $ref: "#/components/schemas/Options"
+    Options:
+      type: object
+      additionalProperties: false
+      properties:
+        max_attempts:
+          type: integer
+          minimum: 1
+          maximum: 10
+          default: 3
+        retry_unsafe:
+          type: boolean
+          default: false
+          description: Permite reintentar POST y PATCH tras un timeout. Puede duplicar efectos en el destino.
+    CreateResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        created:
+          type: boolean
+          description: false si la respuesta es un replay de una Idempotency-Key.
+    JobView:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum: [pending, processing, completed, failed, cancelled]
+        attempts:
+          type: integer
+        max_attempts:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        available_at:
+          type: string
+          format: date-time
+        last_error:
+          type: string
+        result_status_code:
+          type: integer
+        has_result:
+          type: boolean
+    StatusResponse:
+      type: object
+      properties:
+        self:
+          type: string
+        role:
+          type: string
+        leader:
+          type: string
+        jobs:
+          type: integer
+        digest:
+          type: string
+          description: Hash del estado completo. Dos nodos con el mismo digest están convergidos.
+        raft:
+          type: object
+          additionalProperties:
+            type: string
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+    ValidationError:
+      type: object
+      properties:
+        error:
+          type: string
+        field:
+          type: string
+          description: Campo que causó el fallo de validación.

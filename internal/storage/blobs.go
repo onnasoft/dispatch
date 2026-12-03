@@ -183,3 +183,24 @@ func (b *Blobs) GC(referenced func(sha string) bool, olderThan time.Time) (int, 
 	})
 	return removed, err
 }
+
+// Size devuelve los bytes que ocupan los blobs en disco (cifrados). Recorre el
+// directorio: es caro con muchos blobs, así que se llama al consultar métricas.
+func (b *Blobs) Size() (int64, error) {
+	var total int64
+	err := filepath.WalkDir(b.dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		total += info.Size()
+		return nil
+	})
+	return total, err
+}
