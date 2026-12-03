@@ -419,7 +419,7 @@ El servicio no es público y, por ahora, la API de clientes y los endpoints inte
 - Autorización de operaciones internas. Pendiente, junto con la autenticación de clientes.
 - Identificadores estables de nodos.
 - Procedimiento seguro de recuperación: no se puede promover un nodo aislado a líder sin un procedimiento de reconfiguración.
-- Cifrado de payloads en reposo. Pendiente de decisión.
+- Cifrado de payloads en reposo. Pendiente de decisión (D-e).
 
 ## 12. Configuración por defecto
 
@@ -620,7 +620,18 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 - [x] Arranque, unión de nodos y bootstrap. `Bootstrap` y `AddVoter`, probados con un cluster que crece de uno a tres votantes.
 - [x] Pruebas de fallo: caída del líder, caída de followers, pérdida de quórum, reinicio de nodos (recuperan desde disco), partición de red y sincronización de un nodo atrasado mediante snapshot (se verifica que se restaura un snapshot).
 
-**Propagación del commit.** En `hashicorp/raft` v1.8 el líder solo notifica a los replicadores cuando añade entradas, y los heartbeats no llevan el `commit_index`. Sin escrituras posteriores, un follower puede quedarse una entrada atrás. Por eso `Node` añade un barrier tras cada escritura confirmada. El barrier no tiene efecto en la FSM. El mecanismo viene de leer el código de raft. En las pruebas de procesos se vieron followers atrasados, pero el fallo no se pudo reproducir de forma estable, así que el barrier se mantiene como medida de robustez y no como arreglo de un fallo reproducido.
+**Propagación del commit.** En `hashicorp/raft` v1.8 el líder solo notifica a los replicadores cuando añade entradas, según la lectura del código, y los heartbeats no llevarían el `commit_index`. Por eso `Node` añade un barrier tras cada escritura confirmada. El barrier no tiene efecto en la FSM.
+
+**Experimento de atraso** (`DISPATCH_LAG=300 go test -run TestFollowerLagExperiment ./internal/cluster/`). Cada iteración crea un trabajo y comprueba que los dos followers lo aplican en 500 ms. Resultados con 300 iteraciones por modo:
+
+| Transporte | Barrier | Iteraciones con follower atrasado | Peor retardo |
+|---|---|---|---|
+| Memoria | sí | 0 | 2,9 ms |
+| Memoria | no | 0 | 12,4 ms |
+| TCP | sí | 0 | 3,0 ms |
+| TCP | no | 0 | 12,7 ms |
+
+El atraso **no se reproduce** ni con transporte en memoria ni con TCP real. Por tanto, la necesidad del barrier no está demostrada. Se mantiene como medida de seguridad, con el coste de una entrada extra por escritura confirmada. El atraso visto en la prueba de procesos de la Fase 3 no se ha vuelto a reproducir.
 
 **Criterio:** con un nodo caído el cluster sigue aceptando escrituras. Con dos caídos responde `503` y no confirma ninguna escritura. Tras recuperarse, los tres nodos tienen el mismo estado. Las pruebas de partición se ejecutan en un transporte que permita cortar enlaces de forma controlada.
 
@@ -639,7 +650,7 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 **Límites reconocidos (se cierran en la Fase 5 o después):**
 
 - **La ejecución HTTP llegó en la Fase 5**, pero los workers del cluster se inyectan con un `Executor`; las pruebas de la Fase 4 usan ejecutores falsos.
-- **Solo el líder reclama.** Un worker de un follower recibe `ErrNotLeader` y no ejecuta nada. Tras una caída del líder no se ejecuta nada hasta que se elige otro. Repartir la ejecución entre followers exige reenviar los comandos de los workers.
+- **Solo el líder ejecuta (decisión D-a, por ahora).** Un worker de un follower recibe `ErrNotLeader` y no ejecuta nada. Tras una caída del líder no se ejecuta nada hasta que se elige otro. Repartir la ejecución entre followers exige reenviar los comandos de los workers; es un cambio grande que no se justifica mientras el volumen esté por debajo de lo que un líder puede ejecutar.
 - **Los resultados no se replican por el protocolo de peers.** `GET .../result` responde `503` si el blob del resultado no está en el nodo que atiende la petición. Falta el fetch de blobs desde peers.
 - **Los blobs solo se replican al escribir la petición.** Los blobs de resultado se guardan en el nodo que ejecutó el trabajo.
 
@@ -665,8 +676,8 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 - **Blobs de petición ausentes.** Si el nodo que ejecuta no tiene el payload (p. ej. estaba caído al replicarlo), lo pide a los peers con `FetchBlob`, verifica el checksum y lo guarda. Si ningún peer lo tiene, el intento es recuperable. Cubierto por `TestLeaderWithoutRequestBlobFetchesFromPeer`.
 - **Resultados desde cualquier nodo (decisión D-b: fetch bajo demanda).** `GET .../result` en un nodo que no tiene el resultado lo pide a los peers, lo verifica y lo guarda. El resultado no se replica a una mayoría. Si ningún peer lo tiene (p. ej. el nodo que lo guardó está caído), responde `503`. Cubierto por `TestResultIsFetchedFromNodeThatHoldsIt`.
-- **Failover con ejecución HTTP real.** `TestFailoverWithRealHTTPExecution` levanta tres nodos con transporte en memoria, hace caer al líder (con `Abort`, una caída abrupta) mientras la petición está en curso y comprueba que un superviviente completa el trabajo tras la expiración del lease, con generación nueva y dos intentos en el historial. El destino recibe dos peticiones (at-least-once, D-08). Una prueba mutante que quita la expiración de leases hace fallar esta prueba. No cubre caídas en otros puntos del ciclo ni particiones.
-- **Las cabeceras del usuario, incluida `Authorization`, se guardan en el blob sin cifrar.** El cifrado en reposo sigue pendiente (sección 11). No hay logs de ejecución que las copien.
+- **Failover con ejecución HTTP real.** `TestFailoverWithRealHTTPExecution` levanta tres nodos con transporte en memoria, hace caer al líder (con `Abort`, una caída abrupta) mientras la petición está en curso y comprueba que un superviviente completa el trabajo tras la expiración del lease, con generación nueva y dos intentos en el historial. El destino recibe dos peticiones (at-least-once, D-08). Una prueba mutante que quita la expiración de leases hace fallar esta prueba. Los puntos de caída cubiertos son: tras el reclamo y antes de la petición (`TestCrashAfterClaimBeforeRequest`), y tras la respuesta del destino y antes de confirmar (`TestCrashAfterResponseBeforeCommit`). En este último, el destino recibe la petición dos veces, que es el coste de at-least-once (D-08). No cubre particiones de red ni caídas de procesos reales (`SIGKILL`) con ejecución HTTP: `dispatchd` no permite destinos de loopback por diseño, y una prueba con procesos reales necesitaría un destino accesible.
+- **Las cabeceras del usuario, incluida `Authorization`, se guardan en el blob sin cifrar.** Pendiente de decisión (D-e): cifrado con clave gestionada, o redacción de cabeceras sensibles. Requiere decidir cómo se gestiona la clave. No hay logs de ejecución que las copien.
 
 **Criterio:** ninguna petición llega a loopback, redes privadas ni metadata cloud, incluidas las que llegan por redirección. Un `POST` con timeout no se reintenta salvo `retry_unsafe` (`TestPostTimeoutIsNotRetriedWithoutRetryUnsafe`). Un servidor que responde sin parar no agota la memoria: la lectura se corta en 1 MiB. Pruebas: `internal/execution`, más `TestEndToEndHTTPJobs` con un nodo Raft real.
 

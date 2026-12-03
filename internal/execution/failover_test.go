@@ -31,6 +31,13 @@ type cluster3 struct {
 
 func openCluster3(t *testing.T, pol Policy) *cluster3 {
 	t.Helper()
+	return openCluster3Wrap(t, pol, nil)
+}
+
+// openCluster3Wrap permite envolver el ejecutor de cada nodo, para detener la
+// ejecución en un punto concreto del ciclo.
+func openCluster3Wrap(t *testing.T, pol Policy, wrap func(raft.ServerID, cluster.Executor) cluster.Executor) *cluster3 {
+	t.Helper()
 	c := &cluster3{
 		t:      t,
 		ids:    []raft.ServerID{"n1", "n2", "n3"},
@@ -95,7 +102,11 @@ func openCluster3(t *testing.T, pol Policy) *cluster3 {
 				return c.fetchFrom(self, sha)
 			},
 		})
-		c.nodes[id].StartWorker(exec, cluster.WorkerOptions{
+		var run cluster.Executor = exec
+		if wrap != nil {
+			run = wrap(id, exec)
+		}
+		c.nodes[id].StartWorker(run, cluster.WorkerOptions{
 			Slots:         2,
 			Poll:          10 * time.Millisecond,
 			LeaseDuration: 300 * time.Millisecond,

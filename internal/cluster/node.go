@@ -173,8 +173,15 @@ func (n *Node) propagate() {
 	}
 }
 
+// disableBarrier desactiva el barrier. Solo lo usa el experimento que mide el
+// atraso de los followers: no debe cambiarse en producción.
+var disableBarrier = false
+
 // scheduleFlush pide un barrier tras una escritura confirmada. No bloquea.
 func (n *Node) scheduleFlush() {
+	if disableBarrier {
+		return
+	}
 	select {
 	case n.flush <- struct{}{}:
 	default: // ya hay un barrier pendiente que cubre esta escritura
