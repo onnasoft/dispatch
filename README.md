@@ -439,7 +439,28 @@ El cifrado no tiene modo en claro: sin keyring, `dispatchd` no arranca.
 - **Rotación en caliente**: un nodo en marcha no recibe claves nuevas hasta reiniciar.
 - **Pérdida total del keyring**: si ningún nodo conserva la clave, los blobs son irrecuperables y los trabajos pendientes no se pueden ejecutar. Hay que guardar una copia del keyring fuera del cluster.
 - **Compromiso de la CA**: quien tenga `ca.key` puede emitir certificados de nodo y pedir el keyring. Por eso la CA debe estar fuera de los nodos.
-- **Durante la ejecución** el contenido está en claro en memoria. El cifrado en memoria queda para más adelante, por decisión del responsable del proyecto.
+- **Durante la ejecución** el contenido está en claro en memoria. El cifrado en memoria queda para más adelante, por decisión del responsable del proyecto. Pendiente, detallado abajo.
+
+### Cifrado en memoria: pendiente
+
+Estado: no implementado. No es posible probarlo en el equipo de desarrollo, así que lo que sigue queda como lista de trabajo, sin verificar.
+
+**Hardware, según la plataforma de despliegue (no disponible en el equipo de desarrollo):**
+
+- Intel TME / MKTME: cifra toda la RAM. Requiere CPU Xeon con soporte. No disponible en el i7-11800H (sin flags `tme` ni `mktme`).
+- Intel TDX o AMD SEV-SNP (VM confidencial): protege la memoria frente al hipervisor y al host. Requiere nube o servidor con soporte. No disponible: no hay hipervisor ni `/dev/tdx*`.
+- Intel SGX: enclaves para claves. No disponible: sin flag `sgx` ni `/dev/sgx*`.
+- Decisión pendiente: qué plataforma de despliegue se usará (servidores propios o nube). Determina cuál de estas tecnologías aplica.
+
+**Software (pendiente de implementar y probar):**
+
+- Guardar las claves del keyring en `memfd_secret`, o en memoria bloqueada con `mlock`. En el equipo de desarrollo el kernel tiene `CONFIG_SECRETMEM=y`, pero la llamada `memfd_secret` devolvió `EINVAL` en la prueba. Causa sin investigar: puede ser un parámetro de arranque o una restricción del kernel.
+- Límite de memoria bloqueada (`RLIMIT_MEMLOCK`) para el servicio. Aquí es de 8 MB.
+- Desactivar volcados de memoria en `dispatchd`: `RLIMIT_CORE=0` y `PR_SET_DUMPABLE=0`. En este equipo `core_pattern` envía los volcados a `apport`.
+- Swap: `/swap.img` está en la raíz ext4 sin cifrar. Opciones: swap cifrado con clave aleatoria por arranque, o sin swap en producción.
+- Disco: ninguna partición está en dm-crypt. Los blobs ya van cifrados, pero `raft.db` y los snapshots no. Valorar LUKS para el directorio de datos.
+- Buffers de clave: ponerlos a cero al cerrar. En Go es imperfecto: el heap puede conservar copias, y el objeto AEAD guarda su propio horario de claves. Limitación conocida.
+- `yama/ptrace_scope=1` limita la lectura de memoria a procesos hijos. Ayuda, pero no protege frente a root.
 - **Log de Raft**: solo contiene referencias por SHA-256, no cabeceras ni cuerpos.
 
 ### Despliegue seguro
