@@ -1,0 +1,114 @@
+// dispatchd es un miembro del cluster de Atlas Dispatch: un proceso con su
+// propio directorio de datos, transporte raft y API HTTP.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/hashicorp/raft"
+	"github.com/onnasoft/dispatch/internal/cluster"
+)
+
+func main() {
+	var (
+		id        = flag.String("id", "", "id de este nodo (obligatorio)")
+		dataDir   = flag.String("data", "", "directorio de datos (obligatorio)")
+		raftAddr  = flag.String("raft", "", "dirección del transporte raft de este nodo (obligatoria)")
+		httpAddr  = flag.String("http", "", "dirección HTTP de este nodo (obligatoria)")
+		peersArg  = flag.String("peers", "", "miembros: id=raft@http separados por comas, incluido este nodo")
+		bootstrap = flag.Bool("bootstrap", false, "forma el cluster con los miembros de -peers; ignorado si ya existe estado")
+		heartbeat = flag.Duration("heartbeat", time.Second, "intervalo de heartbeat de raft")
+		timeout   = flag.Duration("timeout", 5*time.Second, "tiempo máximo para confirmar una escritura")
+	)
+	flag.Parse()
+	if *id == "" || *dataDir == "" || *raftAddr == "" || *httpAddr == "" || *peersArg == "" {
+		flag.Usage()
+		os.Exit(2)
+	}
+
+	httpPeers, servers, err := parsePeers(*peersArg)
+	if err != nil {
+		log.Fatalf("dispatchd: -peers: %v", err)
+	}
+
+	trans, err := raft.NewTCPTransport(*raftAddr, nil, 3, 2*time.Second, os.Stderr)
+	if err != nil {
+		log.Fatalf("dispatchd: transporte raft: %v", err)
+	}
+	node, err := cluster.Open(cluster.Options{
+		ID:        raft.ServerID(*id),
+		DataDir:   *dataDir,
+		Transport: trans,
+		Tune: func(cfg *raft.Config) {
+			cfg.HeartbeatTimeout = *heartbeat
+			cfg.ElectionTimeout = *heartbeat
+			cfg.LeaderLeaseTimeout = *heartbeat / 2
+		},
+	})
+	if err != nil {
+		log.Fatalf("dispatchd: abrir nodo: %v", err)
+	}
+
+	if *bootstrap {
+		err := node.Bootstrap(servers)
+		if err != nil && !errors.Is(err, raft.ErrCantBootstrap) {
+			log.Fatalf("dispatchd: bootstrap: %v", err)
+		}
+	}
+
+	api := cluster.NewAPI(node, raft.ServerID(*id), httpPeers, *timeout)
+	srv := &http.Server{Addr: *httpAddr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		log.Printf("dispatchd %s: raft %s, http %s", *id, *raftAddr, *httpAddr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("dispatchd: http: %v", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv.Shutdown(shutdown)
+	if err := node.Close(); err != nil {
+		log.Printf("dispatchd: cerrar nodo: %v", err)
+	}
+	trans.Close()
+}
+
+// parsePeers lee "id=raft@http,id=raft@http" y devuelve las direcciones HTTP y
+// los servidores de raft para el bootstrap.
+func parsePeers(s string) (map[raft.ServerID]string, []raft.Server, error) {
+	httpPeers := map[raft.ServerID]string{}
+	var servers []raft.Server
+	for _, item := range strings.Split(s, ",") {
+		id, rest, ok := strings.Cut(strings.TrimSpace(item), "=")
+		if !ok {
+			return nil, nil, fmt.Errorf("entrada %q: se espera id=raft@http", item)
+		}
+		raftA, httpA, ok := strings.Cut(rest, "@")
+		if !ok {
+			return nil, nil, fmt.Errorf("entrada %q: se espera id=raft@http", item)
+		}
+		sid := raft.ServerID(id)
+		if _, dup := httpPeers[sid]; dup {
+			return nil, nil, fmt.Errorf("miembro %q repetido", id)
+		}
+		httpPeers[sid] = httpA
+		servers = append(servers, raft.Server{ID: sid, Address: raft.ServerAddress(raftA), Suffrage: raft.Voter})
+	}
+	return httpPeers, servers, nil
+}

@@ -204,7 +204,13 @@ func (h *harness) waitConverged(want int) {
 // waitConvergedOn exige la convergencia solo en los nodos indicados.
 func (h *harness) waitConvergedOn(want int, ids []raft.ServerID) {
 	h.t.Helper()
-	h.eventually(15*time.Second, fmt.Sprintf("convergencia de %v a %d trabajos", ids, want), func() bool {
+	h.convergeWithin(want, ids, 15*time.Second)
+}
+
+// convergeWithin exige la convergencia de los nodos indicados en un plazo dado.
+func (h *harness) convergeWithin(want int, ids []raft.ServerID, plazo time.Duration) {
+	h.t.Helper()
+	h.eventually(plazo, fmt.Sprintf("convergencia de %v a %d trabajos", ids, want), func() bool {
 		if len(ids) == 0 {
 			return false
 		}

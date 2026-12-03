@@ -47,6 +47,11 @@ type Node struct {
 	r       *raft.Raft
 	machine *Machine
 	dir     *storage.Dir
+
+	// flush avisa al propagador de que hay escrituras confirmadas pendientes de
+	// propagar a los followers. done para el propagador al cerrar.
+	flush chan struct{}
+	done  chan struct{}
 }
 
 // Open arranca un nodo sobre su directorio de datos. Si el directorio ya tiene
@@ -67,7 +72,38 @@ func Open(opt Options) (*Node, error) {
 		dir.Close()
 		return nil, err
 	}
-	return &Node{r: r, machine: m, dir: dir}, nil
+	n := &Node{r: r, machine: m, dir: dir, flush: make(chan struct{}, 1), done: make(chan struct{})}
+	go n.propagate()
+	return n, nil
+}
+
+// propagate hace que los followers apliquen las escrituras confirmadas.
+//
+// En raft, el líder solo envía su commit_index dentro de un AppendEntries, y
+// solo cuando añade entradas nuevas. Sin escrituras posteriores, el último
+// comando confirmado no llega a aplicarse en los followers. Un barrier es una
+// entrada del log que la FSM ignora: al añadirla, el líder envía el commit
+// actualizado. El barrier no dispara otro barrier, así que no hay bucle.
+// Varias escrituras seguidas comparten barrier.
+func (n *Node) propagate() {
+	for {
+		select {
+		case <-n.done:
+			return
+		case <-n.flush:
+			if n.r.State() == raft.Leader {
+				n.r.Barrier(5 * time.Second).Error()
+			}
+		}
+	}
+}
+
+// scheduleFlush pide un barrier tras una escritura confirmada. No bloquea.
+func (n *Node) scheduleFlush() {
+	select {
+	case n.flush <- struct{}{}:
+	default: // ya hay un barrier pendiente que cubre esta escritura
+	}
 }
 
 // Bootstrap forma el cluster inicial con los servidores dados. Solo se llama
@@ -105,6 +141,7 @@ func (n *Node) Propose(cmd fsm.Command, timeout time.Duration) (fsm.ApplyResult,
 	case <-timer.C:
 		return fsm.ApplyResult{}, ErrUnavailable
 	}
+	n.scheduleFlush()
 	resp, ok := f.Response().(applyResponse)
 	if !ok {
 		return fsm.ApplyResult{}, fmt.Errorf("cluster: respuesta inesperada %T", f.Response())
@@ -128,6 +165,15 @@ func (n *Node) mapErr(err error) error {
 // Leader devuelve la dirección del líder conocido, o vacío si no hay.
 func (n *Node) Leader() raft.ServerAddress { return n.r.Leader() }
 
+// LeaderID devuelve el id del líder conocido, o vacío si no hay.
+func (n *Node) LeaderID() raft.ServerID {
+	_, id := n.r.LeaderWithID()
+	return id
+}
+
+// Stats devuelve las estadísticas internas de raft (índices, término, estado).
+func (n *Node) Stats() map[string]string { return n.r.Stats() }
+
 // IsLeader indica si este nodo es el líder.
 func (n *Node) IsLeader() bool { return n.r.State() == raft.Leader }
 
@@ -136,6 +182,7 @@ func (n *Node) Machine() *Machine { return n.machine }
 
 // Close detiene raft y cierra el almacenamiento.
 func (n *Node) Close() error {
+	close(n.done)
 	if err := n.r.Shutdown().Error(); err != nil {
 		return err
 	}

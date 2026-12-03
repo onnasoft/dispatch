@@ -505,7 +505,7 @@ Cada fase tiene criterios de aceptación. Una fase no se da por cerrada hasta cu
 - [x] Evaluar backends embebidos (BoltDB/bbolt y alternativas como Pebble) con una prueba comparativa: escritura con `fsync`, lectura, tamaño en disco y recuperación tras corte. Resultados abajo; código en `bench/storage/`.
 - [x] Implementar `raft.LogStore` y `raft.StableStore` sobre bbolt. `internal/storage/logs.go` envuelve `raft-boltdb/v2`.
 - [x] Serializar y deserializar el estado de la FSM para snapshots. `EncodeSnapshot` / `DecodeSnapshot` / `Restore` en `internal/fsm/snapshot.go`: JSON con orden determinista y versión de formato.
-- [ ] Adaptar `Snapshot` y `Restore` a la interfaz `raft.FSM`. Pendiente de la Fase 3, porque `Apply` debe recibir `*raft.Log`. Los métodos de estado ya están listos.
+- [x] Adaptar `Snapshot` y `Restore` a la interfaz `raft.FSM`. `cluster.Machine` implementa `Apply(*raft.Log)`, `Snapshot` y `Restore` sobre el estado de la FSM.
 - [x] Persistir términos y votos. Van por el `StableStore` de bbolt y se comprueba que sobreviven a reabrir.
 - [x] Detectar corrupción: CRC32C por registro del log (`Logs.GetLog` devuelve `ErrCorruptLog`), CRC64 por snapshot (verificado por el `FileSnapshotStore` de raft, con prueba de corrupción) y comprobación de invariantes al decodificar.
 - [x] Compactación del log: `DeleteRange` probado. El disparo automático tras cada snapshot lo hará raft en la Fase 3.
@@ -585,11 +585,13 @@ Código en `bench/storage/` (módulo Go separado). Equipo: Intel i7-11800H (16 h
 
 ### Fase 3 — Prototipo Raft de tres nodos
 
-- [x] Integrar `hashicorp/raft` con transporte. `internal/cluster`: el transporte TCP de raft funciona con sockets reales; el transporte en memoria se usa para cortar enlaces en las pruebas. Pendiente: ejecutar los tres nodos como procesos separados (el arnés los mantiene en un mismo proceso).
-- [ ] Reenvío de operaciones al líder desde followers (D-02). `Propose` devuelve `NotLeaderError` con la dirección del líder. El reenvío real necesita el endpoint HTTP de la Fase 5.
-- [ ] Respuesta `503` cuando no hay quórum o líder. `Propose` devuelve `ErrUnavailable` y `NotLeaderError`. La traducción a HTTP llega con la API.
+- [x] Integrar `hashicorp/raft` con transporte entre procesos. `cmd/dispatchd` es un proceso por nodo con transporte TCP. `TestProcessesFormClusterForwardAndSurviveCrashes` compila el binario y ejecuta tres procesos reales, con caídas por SIGKILL. Los cortes de red controlados se prueban en memoria, porque en procesos no hay forma portable de cortar enlaces.
+- [x] Reenvío de operaciones al líder desde followers (D-02). La API de `internal/cluster/http.go` reenvía una vez por HTTP al líder conocido, con una cabecera de salto que evita bucles. Cubierto por la prueba de procesos.
+- [x] Respuesta `503` cuando no hay quórum o líder. La API responde `503` con `ErrUnavailable` y cuando no hay líder al que reenviar. La prueba de procesos comprueba que, con dos nodos caídos, la escritura responde `503` y el superviviente no cambia su estado.
 - [x] Arranque, unión de nodos y bootstrap. `Bootstrap` y `AddVoter`, probados con un cluster que crece de uno a tres votantes.
 - [x] Pruebas de fallo: caída del líder, caída de followers, pérdida de quórum, reinicio de nodos (recuperan desde disco), partición de red y sincronización de un nodo atrasado mediante snapshot (se verifica que se restaura un snapshot).
+
+**Propagación del commit.** En `hashicorp/raft` v1.8 el líder solo notifica a los replicadores cuando añade entradas, y los heartbeats no llevan el `commit_index`. Sin escrituras posteriores, un follower puede quedarse una entrada atrás. Por eso `Node` añade un barrier tras cada escritura confirmada. El barrier no tiene efecto en la FSM. El mecanismo viene de leer el código de raft. En las pruebas de procesos se vieron followers atrasados, pero el fallo no se pudo reproducir de forma estable, así que el barrier se mantiene como medida de robustez y no como arreglo de un fallo reproducido.
 
 **Criterio:** con un nodo caído el cluster sigue aceptando escrituras. Con dos caídos responde `503` y no confirma ninguna escritura. Tras recuperarse, los tres nodos tienen el mismo estado. Las pruebas de partición se ejecutan en un transporte que permita cortar enlaces de forma controlada.
 
