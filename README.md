@@ -460,7 +460,6 @@ Estructurados. Cada línea incluye el ID del trabajo, el número de intento, la 
 .
 ├── README.md
 ├── go.mod
-├── main.go                  # "Hello, World" del scaffold inicial; sin uso. El binario real es cmd/dispatchd
 ├── cmd/
 │   └── dispatchd/
 │       └── main.go          # proceso de un nodo: flags, transporte raft TCP, API HTTP
