@@ -316,6 +316,36 @@ paths:
           description: El nodo no es el líder.
         "503":
           description: Sin líder o sin quórum.
+  /internal/admins/revocations:
+    post:
+      summary: Revocar un certificado de administrador
+      description: |
+        Solo con certificado de administrador no revocado, y solo en el líder. El serial
+        se normaliza: mayúsculas, sin ceros a la izquierda y sin dos puntos. Un
+        certificado revocado recibe 403 en todas las rutas de administración.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [serial]
+              additionalProperties: false
+              properties:
+                serial: {type: string, example: "490EA06CC1DC638672B33510E423057E"}
+      responses:
+        "200":
+          description: Revocado en el log.
+        "400":
+          description: Serial mal formado.
+        "401":
+          description: Sin certificado.
+        "403":
+          description: Certificado de nodo o administrador revocado.
+        "409":
+          description: El nodo no es el líder. Ver X-Dispatch-Leader.
+        "503":
+          description: Sin líder o sin quórum.
   /internal/members:
     get:
       summary: Miembros del cluster según Raft

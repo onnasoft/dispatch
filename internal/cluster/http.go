@@ -87,9 +87,10 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/keyring", peerOnly(a.serveKeyring))
 	mux.HandleFunc("GET /internal/status", peerOnly(a.status))
 	mux.HandleFunc("PUT /internal/nodes/{id}/http", peerOnly(a.registerNode))
-	mux.HandleFunc("GET /internal/members", adminOnly(a.listMembers))
-	mux.HandleFunc("POST /internal/members", adminOnly(a.addMember))
-	mux.HandleFunc("DELETE /internal/members/{id}", adminOnly(a.removeMember))
+	mux.HandleFunc("GET /internal/members", a.adminOnly(a.listMembers))
+	mux.HandleFunc("POST /internal/members", a.adminOnly(a.addMember))
+	mux.HandleFunc("DELETE /internal/members/{id}", a.adminOnly(a.removeMember))
+	mux.HandleFunc("POST /internal/admins/revocations", a.adminOnly(a.revokeAdmin))
 	// Métricas: solo para quien tiene certificado de nodo (scrapers incluidos).
 	mux.HandleFunc("GET /metrics", peerOnly(a.node.Metrics().Handler().ServeHTTP))
 	return a.instrument(mux)
@@ -225,20 +226,49 @@ func (a *API) writeMembershipError(w http.ResponseWriter, err error) {
 	}
 }
 
-// adminOnly exige un certificado de administrador. Un certificado de nodo, aunque
-// sea de la misma CA, recibe 403: cambiar la membresía no es un privilegio de nodo.
-func adminOnly(h http.HandlerFunc) http.HandlerFunc {
+// adminOnly exige un certificado de administrador no revocado. Un certificado de
+// nodo, aunque sea de la misma CA, recibe 403: cambiar la membresía no es un
+// privilegio de nodo. La revocación se consulta en el estado local, así que un
+// nodo atrasado puede aceptar un certificado hasta aplicar su revocación.
+func (a *API) adminOnly(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
 			writeError(w, http.StatusUnauthorized, "se requiere certificado de administrador")
 			return
 		}
-		if !pki.IsAdmin(r.TLS.VerifiedChains[0][0]) {
+		leaf := r.TLS.VerifiedChains[0][0]
+		if !pki.IsAdmin(leaf) {
 			writeError(w, http.StatusForbidden, "se requiere certificado de administrador")
+			return
+		}
+		if a.node.Machine().AdminRevoked(pki.CertSerial(leaf)) {
+			writeError(w, http.StatusForbidden, "certificado de administrador revocado")
 			return
 		}
 		h(w, r)
 	}
+}
+
+// revokeAdmin revoca el serial de un certificado de administrador. Solo el líder
+// propone; un follower responde 409 con el líder, como en la membresía.
+func (a *API) revokeAdmin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Serial string `json:"serial"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "cuerpo JSON inválido")
+		return
+	}
+	serial, err := pki.NormalizeSerial(req.Serial)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := a.node.RevokeAdmin(serial, a.opt.Timeout); err != nil {
+		a.writeMembershipError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"serial": serial, "status": "revoked"})
 }
 
 // serveKeyring devuelve el keyring de este nodo a un peer que lo ha perdido.
