@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/onnasoft/dispatch/internal/version"
 	"log"
 	"log/slog"
 	"net"
@@ -47,7 +48,12 @@ func main() {
 		certKey   = flag.String("cert-key", "", "clave privada del certificado del nodo (obligatoria, permisos 0600)")
 		caFile    = flag.String("ca", "", "certificado de la CA del cluster (obligatorio)")
 	)
+	showVersion := flag.Bool("version", false, "muestra la versión y termina")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("dispatchd", version.Version)
+		return
+	}
 	if *id == "" || *dataDir == "" || *raftAddr == "" || *httpAddr == "" || *peersArg == "" ||
 		*keyFile == "" || *certFile == "" || *certKey == "" || *caFile == "" {
 		flag.Usage()

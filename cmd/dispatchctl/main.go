@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/onnasoft/dispatch/internal/pki"
+	"github.com/onnasoft/dispatch/internal/version"
 )
 
 const (
@@ -175,6 +176,9 @@ func main() {
 		err = revoke(args)
 	case "rotate":
 		err = rotate(args)
+	case "-version", "--version", "version":
+		fmt.Println("dispatchctl", version.Version)
+		return
 	case "-h", "--help", "help":
 		usage()
 	default:

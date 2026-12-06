@@ -465,6 +465,26 @@ La API de clientes de cada nodo se publica en `127.0.0.1:8443`, `8444` y `8445`.
 
 Los datos viven en volúmenes con nombre (`n1-data`, etc.). Un `docker compose down` los conserva; `down -v` borra el estado del cluster.
 
+### Versiones e instalación
+
+Una versión es un tag `vX.Y.Z` (con sufijo opcional de pre-release). Para construir los paquetes de una versión:
+
+```
+scripts/release.sh v0.1.0      # genera dist/ con un tar.gz por arquitectura y SHA256SUMS
+```
+
+`release.sh` no publica nada. Cada paquete trae `dispatchd`, `dispatchctl`, `dispatch-pki`, `dispatch-keys`, `install.sh`, la unidad de systemd y la documentación. `dispatchd -version` y `dispatchctl version` muestran la versión con la que se construyó.
+
+En un equipo Linux con systemd:
+
+```
+sudo ./install.sh --version v0.1.0      # o --local ./dist para instalar sin red
+```
+
+El instalador verifica el SHA-256 antes de instalar nada, crea el usuario `dispatch` y las carpetas, y deja la unidad `dispatchd@.service`. No crea certificados ni claves: cada nodo recibe los suyos (ver «Ejecución con Docker», la lista de archivos es la misma). Después, `systemctl enable --now dispatchd@<nodo>`, con `/etc/dispatch/<nodo>.env` a partir de `/etc/dispatch/examples/nodo.env.example`.
+
+Actualizar es volver a ejecutar el instalador con la nueva versión y reiniciar los nodos uno a uno, esperando a que cada uno responda antes de seguir.
+
 ## 10. Ejecución HTTP
 
 ### Transporte compartido

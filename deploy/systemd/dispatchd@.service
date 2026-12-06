@@ -1,0 +1,33 @@
+# Un nodo por instancia: dispatchd@n1, dispatchd@n2, ...
+# Los argumentos van en /etc/dispatch/<nodo>.env, una línea:
+#   DISPATCHD_ARGS=-id n1 -data /var/lib/dispatch/n1 -raft ... (ver install.sh)
+[Unit]
+Description=Dispatch node %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dispatch
+Group=dispatch
+EnvironmentFile=/etc/dispatch/%i.env
+ExecStart=/usr/local/bin/dispatchd $DISPATCHD_ARGS
+Restart=on-failure
+RestartSec=2
+StateDirectory=dispatch
+WorkingDirectory=/var/lib/dispatch
+# Endurecimiento: el proceso solo ve su estado y sus certificados.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/dispatch
+ReadOnlyPaths=/etc/dispatch
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
