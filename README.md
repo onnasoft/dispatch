@@ -364,7 +364,17 @@ Cancela un trabajo `pending` o `processing`. Responde `202` con `{ "id", "status
 
 ### Administración del cluster
 
-La alta y baja de nodos existen a nivel de Raft (`Node.AddVoter` y `Node.RemoveVoter`, probados en proceso). **No hay rutas HTTP para ellas.** Cambiar los miembros exige también actualizar `-peers` en todos los nodos, porque la dirección HTTP de cada miembro es configuración estática.
+La alta y baja de nodos se hacen por HTTP, bajo `/internal/members`, con certificado de nodo:
+
+- `GET /internal/members`: lista los votantes según Raft.
+- `POST /internal/members` con `{"id", "address"}`: añade un votante. Responde `200`.
+- `DELETE /internal/members/{id}`: quita un votante. Responde `200`.
+
+Solo el líder puede cambiar la membresía. Un follower responde `409` con la cabecera `X-Dispatch-Leader`. Si no hay quórum, `503` con `Retry-After`.
+
+**Riesgo abierto:** cualquier nodo con certificado de la CA puede cambiar la membresía. Un nodo comprometido podría quitar a los demás. Hace falta un certificado de administrador distinto de los de nodo; queda pendiente.
+
+Cambiar los miembros sigue exigiendo actualizar `-peers` en todos los nodos, porque la dirección HTTP de cada miembro es configuración estática.
 
 ## 10. Ejecución HTTP
 
@@ -449,15 +459,15 @@ El cifrado no tiene modo en claro: sin keyring, `dispatchd` no arranca.
 
 **Límites que quedan:**
 
-- **No hay reenvoltura**: los blobs antiguos siguen cifrados con su clave original. Mientras existan, esa clave no puede retirarse. Un comando de reenvoltura queda pendiente.
+- **Retirar una clave**: cada blob lleva el ID de la clave con la que se cifró, y las claves anteriores se conservan en el keyring. Así que la rotación no afecta a los blobs antiguos. Una clave solo puede retirarse cuando ningún blob la usa. Hoy no hay comando que lo compruebe ni que reencripte: la reenvoltura queda como trabajo futuro, para cuando haga falta eliminar una clave.
 - **Rotación en caliente**: un nodo en marcha no recibe claves nuevas hasta reiniciar.
 - **Pérdida total del keyring**: si ningún nodo conserva la clave, los blobs son irrecuperables y los trabajos pendientes no se pueden ejecutar. Hay que guardar una copia del keyring fuera del cluster.
 - **Compromiso de la CA**: quien tenga `ca.key` puede emitir certificados de nodo y pedir el keyring. Por eso la CA debe estar fuera de los nodos.
 - **Durante la ejecución** el contenido está en claro en memoria. El cifrado en memoria queda para más adelante, por decisión del responsable del proyecto. Pendiente, detallado abajo.
 
-### Cifrado en memoria: pendiente
+### Cifrado en memoria: funcionalidad futura
 
-Estado: no implementado. No es posible probarlo en el equipo de desarrollo, así que lo que sigue queda como lista de trabajo, sin verificar.
+Estado: no implementado y **no es posible desarrollarlo por ahora**. Depende de hardware y de una plataforma de despliegue que aún no existen en el entorno de desarrollo. Queda como funcionalidad futura. Lo que sigue es una lista de trabajo para cuando haya plataforma, sin verificar.
 
 **Hardware, según la plataforma de despliegue (no disponible en el equipo de desarrollo):**
 
@@ -772,7 +782,7 @@ El atraso **no se reproduce** ni con transporte en memoria ni con TCP real. Por 
 - [x] Métricas Prometheus de la sección 13, en `GET /metrics` con certificado de nodo. Contadores locales al nodo desde su arranque; gauges de estado calculados en cada consulta. Etiquetas fijas: la ruta es la plantilla del mux, nunca la URL real ni un ID. Cubierto por `TestMetricsReflectAcceptedJobsAndStayLowCardinality` y `TestMetricsAndLogsFollowTheJob`.
 - [x] Logs estructurados (JSON con `log/slog`). Cada línea de ciclo de vida lleva `job_id`, `attempt`, `generation` y `node`: `trabajo completado`, `trabajo fallido`, `reintento programado`, `lease perdido`. Sin cabeceras ni cuerpos.
 - [x] Apagado ordenado. `Close` deja de reclamar, espera hasta `-drain` (10 s por defecto) a los trabajos en curso, que siguen renovando su lease y pueden completarse, y después para raft. Los que no terminan a tiempo se abandonan sin reportar: su lease vence y otro nodo los reintenta. Esto es un límite: la recuperación tarda lo que dure el lease (30 s por defecto), no es inmediata. Cubierto por `TestCloseDrainsInFlightJob` y `TestCloseAbandonsJobsAfterDrainTimeout`. `Abort` es la caída abrupta, que usan las pruebas de failover.
-- [~] Alta y baja de nodos. **Implementado a nivel de Raft**: `Node.AddVoter`, `Node.RemoveVoter` y `Node.Members`. Probado en proceso: tras quitar un votante, el quórum se recalcula sobre los restantes, y con un solo votante vivo no se confirma nada (`TestRemoveVoterShrinksQuorum`, `TestJoinAddsVoters`). **Límites:** no hay rutas HTTP de administración (sección 9), y la dirección HTTP de cada miembro es configuración estática (`-peers`), así que cambiar los miembros exige actualizar `-peers` en todos los nodos.
+- [~] Alta y baja de nodos. **Implementado a nivel de Raft y expuesto en `/internal/members`** (probado por `TestMembersRoutesNeedNodeCertificateAndRemoveVoter`). Riesgo abierto: cualquier certificado de nodo puede cambiar la membresía; hace falta un certificado de administrador. **Implementado a nivel de Raft**: `Node.AddVoter`, `Node.RemoveVoter` y `Node.Members`. Probado en proceso: tras quitar un votante, el quórum se recalcula sobre los restantes, y con un solo votante vivo no se confirma nada (`TestRemoveVoterShrinksQuorum`, `TestJoinAddsVoters`). **Límites:** la administración por HTTP no distingue administrador de nodo (ver sección 9), y la dirección HTTP de cada miembro es configuración estática (`-peers`), así que cambiar los miembros exige actualizar `-peers` en todos los nodos.
 - [x] TLS entre nodos (mTLS, TLS 1.3) y certificados de nodo emitidos por la CA. Cubierto por `TestRaftOverMTLSReplicates`, `TestInternalRoutesRequireNodeCertificate` y las pruebas de procesos.
 - [x] Procedimiento de backup y restauración del estado (`storage.Backup`, `storage.Restore`). La copia exige el nodo parado: un `flock` de bbolt lo comprueba y se niega si el nodo está en marcha. El keyring de cifrado no va en la copia: es un fichero aparte que hay que guardar por separado, porque sin él los blobs no se leen. Cubierto por `TestBackupAndRestoreKeepState`.
 - [~] Pruebas de caos. **Cubierto:** reinicios aleatorios de un nodo, con escrituras antes, durante y después. Ningún trabajo confirmado se pierde, todos los nodos convergen al mismo estado y se cumplen los invariantes de la FSM (`TestChaosAcknowledgedJobsSurviveRestarts`; 20 ejecuciones con semillas distintas sin fallo). **Pendiente:** latencia inyectada, particiones prolongadas y caídas simultáneas de dos nodos.

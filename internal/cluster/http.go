@@ -85,6 +85,9 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/blobs/{sha}", peerOnly(a.serveBlob))
 	mux.HandleFunc("GET /internal/keyring", peerOnly(a.serveKeyring))
 	mux.HandleFunc("GET /internal/status", peerOnly(a.status))
+	mux.HandleFunc("GET /internal/members", peerOnly(a.listMembers))
+	mux.HandleFunc("POST /internal/members", peerOnly(a.addMember))
+	mux.HandleFunc("DELETE /internal/members/{id}", peerOnly(a.removeMember))
 	// Métricas: solo para quien tiene certificado de nodo (scrapers incluidos).
 	mux.HandleFunc("GET /metrics", peerOnly(a.node.Metrics().Handler().ServeHTTP))
 	return a.instrument(mux)
@@ -142,6 +145,81 @@ func peerOnly(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		h(w, r)
+	}
+}
+
+// MemberView es un miembro del cluster tal como lo ve Raft.
+type MemberView struct {
+	ID       string `json:"id"`
+	Address  string `json:"address"`
+	Suffrage string `json:"suffrage"`
+}
+
+// MemberRequest pide añadir un votante. La dirección es la de Raft del nodo.
+type MemberRequest struct {
+	ID      string `json:"id"`
+	Address string `json:"address"`
+}
+
+// listMembers devuelve la configuración de Raft. Lectura local: puede ir por detrás.
+func (a *API) listMembers(w http.ResponseWriter, r *http.Request) {
+	ms, err := a.node.Members()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	out := make([]MemberView, 0, len(ms))
+	for _, m := range ms {
+		out = append(out, MemberView{ID: string(m.ID), Address: string(m.Address), Suffrage: m.Suffrage.String()})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// addMember añade un votante. Solo el líder puede hacerlo; un follower responde
+// 409 con la dirección del líder para que el operador reintente allí.
+func (a *API) addMember(w http.ResponseWriter, r *http.Request) {
+	var req MemberRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "cuerpo JSON inválido")
+		return
+	}
+	if req.ID == "" || req.Address == "" {
+		writeError(w, http.StatusBadRequest, "id y address son obligatorios")
+		return
+	}
+	if err := a.node.AddVoter(raft.ServerID(req.ID), raft.ServerAddress(req.Address), a.opt.Timeout); err != nil {
+		a.writeMembershipError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, req)
+}
+
+// removeMember quita un votante por su ID. Mismas reglas que addMember.
+func (a *API) removeMember(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "id obligatorio")
+		return
+	}
+	if err := a.node.RemoveVoter(raft.ServerID(id), a.opt.Timeout); err != nil {
+		a.writeMembershipError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"id": id, "status": "removed"})
+}
+
+// writeMembershipError traduce los errores de membresía a códigos HTTP.
+func (a *API) writeMembershipError(w http.ResponseWriter, err error) {
+	var nl *NotLeaderError
+	switch {
+	case errors.As(err, &nl):
+		w.Header().Set("X-Dispatch-Leader", string(nl.Leader))
+		writeError(w, http.StatusConflict, "este nodo no es el líder: reintenta en el líder indicado")
+	case errors.Is(err, ErrUnavailable):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, err.Error())
 	}
 }
 

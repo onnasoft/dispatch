@@ -284,8 +284,71 @@ paths:
                 $ref: "#/components/schemas/StatusResponse"
         "401":
           description: Sin certificado de nodo.
+  /internal/members:
+    get:
+      summary: Miembros del cluster según Raft
+      description: 'Solo con certificado de nodo. Lectura local: puede ir por detrás del líder.'
+      responses:
+        "200":
+          description: Lista de votantes.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MemberView"
+        "401":
+          description: Sin certificado de nodo.
+    post:
+      summary: Añadir un votante
+      description: |
+        Solo con certificado de nodo y solo en el líder. Un follower responde 409 con la
+        dirección del líder en la cabecera X-Dispatch-Leader.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemberRequest"
+      responses:
+        "200":
+          description: Votante añadido.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemberRequest"
+        "400":
+          description: Cuerpo inválido o campos vacíos.
+        "401":
+          description: Sin certificado de nodo.
+        "409":
+          description: El nodo no es el líder. Ver X-Dispatch-Leader.
+        "503":
+          description: Sin líder o sin quórum. Reintentar tras Retry-After.
+  /internal/members/{id}:
+    parameters:
+      - $ref: "#/components/parameters/MemberID"
+    delete:
+      summary: Quitar un votante
+      description: Solo con certificado de nodo y solo en el líder. Mismas reglas que el POST.
+      responses:
+        "200":
+          description: Votante quitado.
+        "401":
+          description: Sin certificado de nodo.
+        "409":
+          description: El nodo no es el líder. Ver X-Dispatch-Leader.
+        "503":
+          description: Sin líder o sin quórum. Reintentar tras Retry-After.
 components:
   parameters:
+    MemberID:
+      name: id
+      in: path
+      required: true
+      description: Identificador Raft del nodo (ej. p1).
+      schema:
+        type: string
     JobID:
       name: id
       in: path
@@ -294,6 +357,20 @@ components:
       schema:
         type: string
   schemas:
+    MemberView:
+      type: object
+      required: [id, address, suffrage]
+      properties:
+        id: {type: string}
+        address: {type: string, description: 'Dirección de Raft.'}
+        suffrage: {type: string, example: Voter}
+    MemberRequest:
+      type: object
+      required: [id, address]
+      additionalProperties: false
+      properties:
+        id: {type: string}
+        address: {type: string, description: 'Dirección de Raft del nodo.'}
     CreateRequest:
       type: object
       required: [method, url]
