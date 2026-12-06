@@ -349,6 +349,7 @@ func (a *API) createRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.replicate(r.Context(), p.SHA256, p.Blob); err != nil {
+		a.node.log.Warn("DIAG replicate", "remote", r.RemoteAddr, "forwarded", r.Header.Get(hopHeader) != "", "ctxerr", fmt.Sprint(r.Context().Err()), "cause", fmt.Sprint(context.Cause(r.Context())), "err", err.Error())
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
@@ -458,6 +459,7 @@ func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
 // replicate envía el blob a los votantes y espera a que una mayoría lo tenga. Este
 // nodo cuenta como una réplica, así que basta con la mitad de los votantes menos uno.
 func (a *API) replicate(ctx context.Context, sha string, blob []byte) error {
+	start := time.Now()
 	addrs, total := a.voters()
 	var peers []string
 	for id, addr := range addrs {
@@ -478,12 +480,16 @@ func (a *API) replicate(ctx context.Context, sha string, blob []byte) error {
 	}
 	acks := 0
 	for range peers {
-		if err := <-ch; err == nil {
+		err := <-ch
+		if err == nil {
 			acks++
 			if acks >= need {
 				return nil
 			}
+			continue
 		}
+		// Sin esto, el 503 no dice qué peer falló ni por qué.
+		a.node.log.Warn("réplica de blob fallida", "sha", sha, "err", err, "DIAGctx", fmt.Sprint(ctx.Err()), "DIAGcause", fmt.Sprint(context.Cause(ctx)), "DIAGtimeout", a.opt.Timeout.String(), "DIAGelapsed", time.Since(start).String())
 	}
 	return errNoReplicationQuorum
 }

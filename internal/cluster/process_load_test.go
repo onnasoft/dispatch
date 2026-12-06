@@ -3,6 +3,7 @@ package cluster
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"os"
@@ -28,7 +29,18 @@ func TestLoadProcesses(t *testing.T) {
 
 	c := newCluster3(t)
 	c.startAll()
-	c.waitLeader(20 * time.Second)
+	// Esperar a que todos los nodos conozcan al mismo líder, no solo a que exista uno.
+	// Un follower sin líder conocido responde 503, y eso no es un fallo de la API.
+	lid := c.waitLeader(20 * time.Second)
+	c.eventually(20*time.Second, "todos los nodos conocen al líder "+lid, func() bool {
+		for _, id := range c.running() {
+			s, err := c.status(id)
+			if err != nil || s.Leader != lid {
+				return false
+			}
+		}
+		return true
+	})
 
 	var (
 		mu     sync.Mutex
@@ -63,11 +75,12 @@ func TestLoadProcesses(t *testing.T) {
 					continue
 				}
 				var cr CreateResponse
-				json.NewDecoder(resp.Body).Decode(&cr)
+				raw, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
+				json.Unmarshal(raw, &cr)
 				if resp.StatusCode != http.StatusAccepted {
 					failed.Add(1)
-					sample.Store(fmt.Sprintf("POST %d", resp.StatusCode))
+					sample.Store(fmt.Sprintf("POST %d en %s, cuerpo %s, t+%s", resp.StatusCode, via, strings.TrimSpace(string(raw)), time.Since(start).Round(time.Millisecond)))
 					continue
 				}
 				// Consulta en otro nodo, sin cabecera de token: puede llegar antes de aplicar.
@@ -101,6 +114,15 @@ func TestLoadProcesses(t *testing.T) {
 
 	if n := failed.Load(); n > 0 {
 		s, _ := sample.Load().(string)
+		// Diagnóstico: líneas de raft de cada nodo, para ver la secuencia de elecciones.
+		for _, pid := range c.order {
+			b, _ := os.ReadFile(c.procs[pid].logPath)
+			for _, line := range strings.Split(string(b), "\n") {
+				if strings.Contains(line, "raft:") || strings.Contains(line, "réplica de blob") || strings.Contains(line, "DIAG") {
+					t.Logf("raft %s: %s", pid, line)
+				}
+			}
+		}
 		t.Fatalf("%d peticiones fallaron de %d; ejemplo: %s", n, total, s)
 	}
 	c.waitSameState(total, 60*time.Second)
