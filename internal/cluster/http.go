@@ -16,6 +16,7 @@ import (
 
 	"github.com/hashicorp/raft"
 	"github.com/onnasoft/dispatch/internal/fsm"
+	"github.com/onnasoft/dispatch/internal/pki"
 	"github.com/onnasoft/dispatch/internal/requests"
 	"github.com/onnasoft/dispatch/internal/storage"
 )
@@ -85,9 +86,9 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/blobs/{sha}", peerOnly(a.serveBlob))
 	mux.HandleFunc("GET /internal/keyring", peerOnly(a.serveKeyring))
 	mux.HandleFunc("GET /internal/status", peerOnly(a.status))
-	mux.HandleFunc("GET /internal/members", peerOnly(a.listMembers))
-	mux.HandleFunc("POST /internal/members", peerOnly(a.addMember))
-	mux.HandleFunc("DELETE /internal/members/{id}", peerOnly(a.removeMember))
+	mux.HandleFunc("GET /internal/members", adminOnly(a.listMembers))
+	mux.HandleFunc("POST /internal/members", adminOnly(a.addMember))
+	mux.HandleFunc("DELETE /internal/members/{id}", adminOnly(a.removeMember))
 	// Métricas: solo para quien tiene certificado de nodo (scrapers incluidos).
 	mux.HandleFunc("GET /metrics", peerOnly(a.node.Metrics().Handler().ServeHTTP))
 	return a.instrument(mux)
@@ -220,6 +221,22 @@ func (a *API) writeMembershipError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+// adminOnly exige un certificado de administrador. Un certificado de nodo, aunque
+// sea de la misma CA, recibe 403: cambiar la membresía no es un privilegio de nodo.
+func adminOnly(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+			writeError(w, http.StatusUnauthorized, "se requiere certificado de administrador")
+			return
+		}
+		if !pki.IsAdmin(r.TLS.VerifiedChains[0][0]) {
+			writeError(w, http.StatusForbidden, "se requiere certificado de administrador")
+			return
+		}
+		h(w, r)
 	}
 }
 

@@ -364,7 +364,7 @@ Cancela un trabajo `pending` o `processing`. Responde `202` con `{ "id", "status
 
 ### Administración del cluster
 
-La alta y baja de nodos se hacen por HTTP, bajo `/internal/members`, con certificado de nodo:
+La alta y baja de nodos se hacen por HTTP, bajo `/internal/members`, con **certificado de administrador** (no de nodo):
 
 - `GET /internal/members`: lista los votantes según Raft.
 - `POST /internal/members` con `{"id", "address"}`: añade un votante. Responde `200`.
@@ -372,7 +372,7 @@ La alta y baja de nodos se hacen por HTTP, bajo `/internal/members`, con certifi
 
 Solo el líder puede cambiar la membresía. Un follower responde `409` con la cabecera `X-Dispatch-Leader`. Si no hay quórum, `503` con `Retry-After`.
 
-**Riesgo abierto:** cualquier nodo con certificado de la CA puede cambiar la membresía. Un nodo comprometido podría quitar a los demás. Hace falta un certificado de administrador distinto de los de nodo; queda pendiente.
+Un certificado de administrador lleva un uso extendido propio (`pki.AdminUsage`). Un certificado de nodo de la misma CA recibe `403`. Sin certificado, `401`. El administrador genera su clave en su equipo con `dispatch-pki admin-req` y solo envía la petición; la CA la firma con `dispatch-pki admin-sign`. La validez es de 180 días. El OID de `AdminUsage` es de ejemplo: en un despliegue real se sustituye por uno propio antes de emitir certificados.
 
 Cambiar los miembros sigue exigiendo actualizar `-peers` en todos los nodos, porque la dirección HTTP de cada miembro es configuración estática.
 
@@ -442,7 +442,7 @@ Certificados: `dispatch-pki` genera una CA y un certificado por nodo, con IP y n
 
 ### Cluster
 
-- Autorización de operaciones internas más allá del certificado de nodo: pendiente.
+- Autorización de operaciones internas más allá del certificado de nodo: pendiente, salvo la membresía, que exige certificado de administrador.
 - Identificadores estables de nodos.
 - Procedimiento seguro de recuperación: no se puede promover un nodo aislado a líder sin un procedimiento de reconfiguración.
 ### Cifrado de blobs en reposo (D-e)
@@ -782,7 +782,7 @@ El atraso **no se reproduce** ni con transporte en memoria ni con TCP real. Por 
 - [x] Métricas Prometheus de la sección 13, en `GET /metrics` con certificado de nodo. Contadores locales al nodo desde su arranque; gauges de estado calculados en cada consulta. Etiquetas fijas: la ruta es la plantilla del mux, nunca la URL real ni un ID. Cubierto por `TestMetricsReflectAcceptedJobsAndStayLowCardinality` y `TestMetricsAndLogsFollowTheJob`.
 - [x] Logs estructurados (JSON con `log/slog`). Cada línea de ciclo de vida lleva `job_id`, `attempt`, `generation` y `node`: `trabajo completado`, `trabajo fallido`, `reintento programado`, `lease perdido`. Sin cabeceras ni cuerpos.
 - [x] Apagado ordenado. `Close` deja de reclamar, espera hasta `-drain` (10 s por defecto) a los trabajos en curso, que siguen renovando su lease y pueden completarse, y después para raft. Los que no terminan a tiempo se abandonan sin reportar: su lease vence y otro nodo los reintenta. Esto es un límite: la recuperación tarda lo que dure el lease (30 s por defecto), no es inmediata. Cubierto por `TestCloseDrainsInFlightJob` y `TestCloseAbandonsJobsAfterDrainTimeout`. `Abort` es la caída abrupta, que usan las pruebas de failover.
-- [~] Alta y baja de nodos. **Implementado a nivel de Raft y expuesto en `/internal/members`** (probado por `TestMembersRoutesNeedNodeCertificateAndRemoveVoter`). Riesgo abierto: cualquier certificado de nodo puede cambiar la membresía; hace falta un certificado de administrador. **Implementado a nivel de Raft**: `Node.AddVoter`, `Node.RemoveVoter` y `Node.Members`. Probado en proceso: tras quitar un votante, el quórum se recalcula sobre los restantes, y con un solo votante vivo no se confirma nada (`TestRemoveVoterShrinksQuorum`, `TestJoinAddsVoters`). **Límites:** la administración por HTTP no distingue administrador de nodo (ver sección 9), y la dirección HTTP de cada miembro es configuración estática (`-peers`), así que cambiar los miembros exige actualizar `-peers` en todos los nodos.
+- [~] Alta y baja de nodos. **Implementado a nivel de Raft y expuesto en `/internal/members`** (probado por `TestMembersRoutesNeedAdminCertificate`). Cerrado en este punto. El certificado de administrador ya existe: solo puede cambiar la membresía, y un certificado de nodo recibe 403. **Implementado a nivel de Raft**: `Node.AddVoter`, `Node.RemoveVoter` y `Node.Members`. Probado en proceso: tras quitar un votante, el quórum se recalcula sobre los restantes, y con un solo votante vivo no se confirma nada (`TestRemoveVoterShrinksQuorum`, `TestJoinAddsVoters`). **Límites:** la administración por HTTP no distingue administrador de nodo (ver sección 9), y la dirección HTTP de cada miembro es configuración estática (`-peers`), así que cambiar los miembros exige actualizar `-peers` en todos los nodos.
 - [x] TLS entre nodos (mTLS, TLS 1.3) y certificados de nodo emitidos por la CA. Cubierto por `TestRaftOverMTLSReplicates`, `TestInternalRoutesRequireNodeCertificate` y las pruebas de procesos.
 - [x] Procedimiento de backup y restauración del estado (`storage.Backup`, `storage.Restore`). La copia exige el nodo parado: un `flock` de bbolt lo comprueba y se niega si el nodo está en marcha. El keyring de cifrado no va en la copia: es un fichero aparte que hay que guardar por separado, porque sin él los blobs no se leen. Cubierto por `TestBackupAndRestoreKeepState`.
 - [~] Pruebas de caos. **Cubierto:** reinicios aleatorios de un nodo, con escrituras antes, durante y después. Ningún trabajo confirmado se pierde, todos los nodos convergen al mismo estado y se cumplen los invariantes de la FSM (`TestChaosAcknowledgedJobsSurviveRestarts`; 20 ejecuciones con semillas distintas sin fallo). **Pendiente:** latencia inyectada, particiones prolongadas y caídas simultáneas de dos nodos.
