@@ -33,9 +33,15 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.version.outputs.tag }}
+      # actions/checkout no puede traer este repo (objetos SHA-256 frente al cliente
+      # SHA-1 del runner). El tarball del tag tiene exactamente los mismos archivos.
+      - name: Descargar el código del tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          curl -fsSL "https://github.com/${{ github.repository }}/archive/refs/tags/$TAG.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/src" --strip-components=1
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -49,7 +55,7 @@ jobs:
       - name: Construir y publicar
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ runner.temp }}/src
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
