@@ -1,0 +1,175 @@
+# Cluster Dispatch de tres nodos en Kubernetes.
+#
+# Antes de aplicar: crear el namespace y los secretos (ver README.md de esta carpeta)
+# y sustituir IMAGE por la imagen publicada. El nombre del pod (dispatch-0, -1, -2) es
+# el ID del nodo; dispatch-0 es el único que lleva -bootstrap (ignorado si ya hay estado).
+apiVersion: v1
+kind: Service
+metadata:
+  name: dispatch
+  namespace: dispatch
+  labels: { app: dispatch }
+spec:
+  clusterIP: None                     # headless: cada pod tiene su DNS estable
+  publishNotReadyAddresses: true      # los nodos se encuentran antes de estar listos
+  selector: { app: dispatch }
+  ports:
+    - name: raft
+      port: 7000
+    - name: https
+      port: 8443
+---
+# API de clientes dentro del cluster. El TLS es de extremo a extremo: el Service es
+# TCP puro, así que el certificado de cliente llega al nodo sin tocarlo.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dispatch-api
+  namespace: dispatch
+  labels: { app: dispatch }
+spec:
+  type: ClusterIP
+  selector: { app: dispatch }
+  ports:
+    - name: https
+      port: 8443
+      targetPort: 8443
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: dispatch
+  namespace: dispatch
+spec:
+  minAvailable: 2                     # con 3 nodos, el quórum sobrevive a un desalojo
+  selector:
+    matchLabels: { app: dispatch }
+---
+# Solo los pods de dispatch hablan entre sí (raft, réplicas, reenvío). Los clientes
+# llegan desde namespaces etiquetados dispatch-client=true.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dispatch
+  namespace: dispatch
+spec:
+  podSelector:
+    matchLabels: { app: dispatch }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: dispatch }
+      ports:
+        - { port: 7000, protocol: TCP }
+        - { port: 8443, protocol: TCP }
+    - from:
+        - namespaceSelector:
+            matchLabels: { dispatch-client: "true" }
+      ports:
+        - { port: 8443, protocol: TCP }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: dispatch
+  namespace: dispatch
+  labels: { app: dispatch }
+spec:
+  serviceName: dispatch
+  replicas: 3
+  selector:
+    matchLabels: { app: dispatch }
+  template:
+    metadata:
+      labels: { app: dispatch }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001                # los secretos quedan legibles por el usuario 10001
+        seccompProfile: { type: RuntimeDefault }
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - name: pki
+          secret:
+            secretName: dispatch-pki  # ca.pem, keyring.json y <pod>.pem / <pod>.key
+        - name: node-files           # copia con permisos correctos (ver initContainer)
+          emptyDir: { medium: Memory }
+        - name: tmp
+          emptyDir: {}
+      initContainers:
+        # El secreto se monta con 0440 y no se puede poner 0600 desde el volumen. Esta
+        # copia la hace el propio usuario 10001, así que los archivos quedan con sus
+        # permisos: cert.key y keyring.json en 0600 (dispatchd rechaza el keyring si no).
+        - name: prepare-pki
+          image: IMAGE
+          command: ["/bin/sh", "-eu", "-c"]
+          args:
+            - |
+              NODE="$(hostname)"
+              cp "/pki/$NODE.pem" /run/dispatch/cert.pem
+              cp "/pki/$NODE.key" /run/dispatch/cert.key
+              cp /pki/ca.pem /run/dispatch/ca.pem
+              cp /pki/keyring.json /run/dispatch/keyring.json
+              chmod 0600 /run/dispatch/cert.key /run/dispatch/keyring.json
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: pki, mountPath: /pki, readOnly: true }
+            - { name: node-files, mountPath: /run/dispatch }
+      containers:
+        - name: dispatchd
+          image: IMAGE
+          command: ["/bin/sh", "-eu", "-c"]
+          args:
+            - |
+              NODE="$(hostname)"
+              BOOT=""
+              [ "$NODE" = "dispatch-0" ] && BOOT="-bootstrap"
+              exec /usr/local/bin/dispatchd \
+                -id "$NODE" \
+                -data /var/lib/dispatch \
+                -raft 0.0.0.0:7000 \
+                -http 0.0.0.0:8443 \
+                -advertise "$NODE.dispatch.dispatch.svc.cluster.local:8443" \
+                -peers "$PEERS" \
+                -key-file /run/dispatch/keyring.json \
+                -cert /run/dispatch/cert.pem \
+                -cert-key /run/dispatch/cert.key \
+                -ca /run/dispatch/ca.pem \
+                -timeout 3s $BOOT
+          env:
+            - name: PEERS
+              value: "dispatch-0=dispatch-0.dispatch.dispatch.svc.cluster.local:7000@dispatch-0.dispatch.dispatch.svc.cluster.local:8443,dispatch-1=dispatch-1.dispatch.dispatch.svc.cluster.local:7000@dispatch-1.dispatch.dispatch.svc.cluster.local:8443,dispatch-2=dispatch-2.dispatch.dispatch.svc.cluster.local:7000@dispatch-2.dispatch.dispatch.svc.cluster.local:8443"
+          ports:
+            - { name: raft, containerPort: 7000 }
+            - { name: https, containerPort: 8443 }
+          readinessProbe:
+            tcpSocket: { port: 8443 }
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: 8443 }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: node-files, mountPath: /run/dispatch, readOnly: true }
+            - { name: data, mountPath: /var/lib/dispatch }
+            - { name: tmp, mountPath: /tmp }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 5Gi }
