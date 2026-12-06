@@ -1,0 +1,83 @@
+# Cluster de tres nodos. Antes de arrancar, preparar ./secrets/<nodo>/ con:
+#   cert.pem, cert.key  certificado de nodo (DNS n1/n2/n3 en la SAN) y su clave
+#   ca.pem              certificado de la CA del cluster (sin ca.key)
+#   keyring.json        keyring de cifrado de blobs (permisos 0600)
+# Las claves deben ser legibles por el usuario 10001 del contenedor.
+#
+# La API de clientes (8443) se publica solo en la interfaz de loopback. Para exponerla
+# a una red privada, cambiar BIND_ADDR en .env. No publicar en Internet.
+
+x-node: &node
+  build: .
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp"]
+  stop_grace_period: 20s
+  networks: [cluster]
+
+services:
+  n1:
+    <<: *node
+    command:
+      - -id=n1
+      - -data=/var/lib/dispatch
+      - -raft=0.0.0.0:7000
+      - -http=0.0.0.0:8443
+      - -advertise=n1:8443
+      - -peers=n1=n1:7000@n1:8443,n2=n2:7000@n2:8443,n3=n3:7000@n3:8443
+      - -bootstrap
+      - -key-file=/etc/dispatch/keyring.json
+      - -cert=/etc/dispatch/cert.pem
+      - -cert-key=/etc/dispatch/cert.key
+      - -ca=/etc/dispatch/ca.pem
+    volumes:
+      - ./secrets/n1:/etc/dispatch:ro
+      - n1-data:/var/lib/dispatch
+    ports: ["${BIND_ADDR:-127.0.0.1}:8443:8443"]
+
+  n2:
+    <<: *node
+    command:
+      - -id=n2
+      - -data=/var/lib/dispatch
+      - -raft=0.0.0.0:7000
+      - -http=0.0.0.0:8443
+      - -advertise=n2:8443
+      - -peers=n1=n1:7000@n1:8443,n2=n2:7000@n2:8443,n3=n3:7000@n3:8443
+      - -key-file=/etc/dispatch/keyring.json
+      - -cert=/etc/dispatch/cert.pem
+      - -cert-key=/etc/dispatch/cert.key
+      - -ca=/etc/dispatch/ca.pem
+    volumes:
+      - ./secrets/n2:/etc/dispatch:ro
+      - n2-data:/var/lib/dispatch
+    ports: ["${BIND_ADDR:-127.0.0.1}:8444:8443"]
+
+  n3:
+    <<: *node
+    command:
+      - -id=n3
+      - -data=/var/lib/dispatch
+      - -raft=0.0.0.0:7000
+      - -http=0.0.0.0:8443
+      - -advertise=n3:8443
+      - -peers=n1=n1:7000@n1:8443,n2=n2:7000@n2:8443,n3=n3:7000@n3:8443
+      - -key-file=/etc/dispatch/keyring.json
+      - -cert=/etc/dispatch/cert.pem
+      - -cert-key=/etc/dispatch/cert.key
+      - -ca=/etc/dispatch/ca.pem
+    volumes:
+      - ./secrets/n3:/etc/dispatch:ro
+      - n3-data:/var/lib/dispatch
+    ports: ["${BIND_ADDR:-127.0.0.1}:8445:8443"]
+
+networks:
+  cluster:
+    driver: bridge
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:

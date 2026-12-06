@@ -442,6 +442,29 @@ Un nodo que aún no ha aplicado la revocación puede aceptar el certificado revo
 
 El nodo anuncia la dirección de `-advertise` (por defecto, la de `-http`). Debe ser `host:puerto` alcanzable por los demás; `:8443` no sirve.
 
+### Ejecución con Docker
+
+`Dockerfile` construye una imagen mínima (Alpine) con `dispatchd` y `dispatchctl`. Corre como usuario 10001, sin privilegios, con sistema de archivos de solo lectura y sin capacidades de Linux. Los certificados, el keyring y los datos no van en la imagen.
+
+`docker-compose.yml` levanta tres nodos. Antes de arrancar, preparar `secrets/<nodo>/` (fuera de git):
+
+```
+secrets/n1/cert.pem     certificado de nodo, con n1 en la SAN (DNS)
+secrets/n1/cert.key     su clave, permisos 0600, dueño 10001
+secrets/n1/ca.pem       certificado de la CA (nunca ca.key)
+secrets/n1/keyring.json keyring de cifrado de blobs, 0600, dueño 10001
+```
+
+Lo mismo para `n2` y `n3`. Los certificados de nodo se emiten con `dispatch-pki node ... -dns n1`, en la máquina de la CA.
+
+```
+docker compose up -d --build
+```
+
+La API de clientes de cada nodo se publica en `127.0.0.1:8443`, `8444` y `8445`. Para una red privada, poner `BIND_ADDR` en `.env` con la IP de esa interfaz. El puerto de Raft (7000) y la comunicación entre nodos quedan solo en la red `cluster` del compose.
+
+Los datos viven en volúmenes con nombre (`n1-data`, etc.). Un `docker compose down` los conserva; `down -v` borra el estado del cluster.
+
 ## 10. Ejecución HTTP
 
 ### Transporte compartido

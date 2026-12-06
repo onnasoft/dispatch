@@ -1,0 +1,7 @@
+.git
+bench
+docs
+README.md
+secrets
+**/*.key
+**/*.pem
