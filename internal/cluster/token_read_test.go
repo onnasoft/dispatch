@@ -23,7 +23,7 @@ func (ac *apiCluster) rawDo(via raft.ServerID, method, path, body string, header
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := ac.clients[via].Do(req)
+	resp, err := ac.api.Do(req)
 	if err != nil {
 		ac.t.Fatal(err)
 	}

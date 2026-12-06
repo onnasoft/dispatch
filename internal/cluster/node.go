@@ -366,9 +366,9 @@ func (n *Node) RegisterMember(id, httpAddr string, timeout time.Duration) error 
 	return err
 }
 
-// RevokeAdmin propone la revocación de un serial de administrador.
-func (n *Node) RevokeAdmin(serial string, timeout time.Duration) error {
-	_, err := n.Propose(fsm.RevokeAdmin{Serial: serial}, timeout)
+// RevokeCert propone la revocación de un serial de administrador.
+func (n *Node) RevokeCert(serial string, timeout time.Duration) error {
+	_, err := n.Propose(fsm.RevokeCert{Serial: serial}, timeout)
 	return err
 }
 

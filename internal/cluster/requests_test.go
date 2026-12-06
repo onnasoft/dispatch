@@ -19,6 +19,7 @@ import (
 // apiCluster es un cluster de tres nodos con su API HTTP real en httptest.
 type apiCluster struct {
 	*harness
+	api     *http.Client // certificado de cliente, para /api/v1
 	apis    map[raft.ServerID]*API
 	srvs    map[raft.ServerID]*httptest.Server
 	peers   map[raft.ServerID]string
@@ -50,6 +51,7 @@ func newAPIClusterWith(t *testing.T, timing Timing, maxPending int) *apiCluster 
 		certs[id] = testNodeCert(t, ca, string(id))
 		ac.clients[id] = mtlsClient(t, ca, certs[id])
 	}
+	ac.api = apiClient(t, ca)
 	// Los servidores se crean antes de la API: cada API necesita la dirección de
 	// todos los peers.
 	for _, id := range h.ids {
@@ -88,7 +90,7 @@ func (ac *apiCluster) do(via raft.ServerID, method, path, body string, headers m
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := ac.clients[via].Do(req)
+	resp, err := ac.api.Do(req)
 	if err != nil {
 		ac.t.Fatalf("%s %s vía %s: %v", method, path, via, err)
 	}
@@ -282,7 +284,7 @@ func TestQueueLimitReturns503WithRetryAfter(t *testing.T) {
 	_, keep := ac.create(lid, validBody("q2"), map[string]string{"Idempotency-Key": "clave-q2"})
 
 	req, _ := http.NewRequest(http.MethodPost, "https://"+ac.peers[lid]+"/api/v1/requests", strings.NewReader(validBody("q3")))
-	resp, err := ac.clients[lid].Do(req)
+	resp, err := ac.api.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

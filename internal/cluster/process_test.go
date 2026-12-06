@@ -49,6 +49,7 @@ type cluster3 struct {
 	procs     map[string]*proceso
 	order     []string
 	client    *http.Client
+	api       *http.Client // certificado de cliente, para /api/v1
 }
 
 // buildDispatchd compila el binario una vez por prueba.
@@ -215,6 +216,7 @@ func newCluster3(t *testing.T) *cluster3 {
 		t.Fatal(err)
 	}
 	c.client = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{TLSClientConfig: clientTLS}}
+	c.api = apiClient(t, ca)
 	c.root = root
 	for i := 1; i <= 3; i++ {
 		id := fmt.Sprintf("p%d", i)
@@ -310,7 +312,7 @@ func (c *cluster3) running() []string {
 func (c *cluster3) post(id string, n int) (int, string) {
 	c.t.Helper()
 	body := fmt.Sprintf(`{"method":"POST","url":"http://10.0.0.1:9/hook/%d","body":"payload-%d"}`, n, n)
-	resp, err := c.client.Post("https://"+c.procs[id].httpAddr+"/api/v1/requests", "application/json", strings.NewReader(body))
+	resp, err := c.api.Post("https://"+c.procs[id].httpAddr+"/api/v1/requests", "application/json", strings.NewReader(body))
 	if err != nil {
 		c.t.Fatalf("POST a %s: %v", id, err)
 	}
@@ -323,7 +325,7 @@ func (c *cluster3) post(id string, n int) (int, string) {
 // getJob consulta un trabajo en un nodo y devuelve su código HTTP.
 func (c *cluster3) getJob(id, jobID string) int {
 	c.t.Helper()
-	resp, err := c.client.Get("https://" + c.procs[id].httpAddr + "/api/v1/requests/" + jobID)
+	resp, err := c.api.Get("https://" + c.procs[id].httpAddr + "/api/v1/requests/" + jobID)
 	if err != nil {
 		c.t.Fatalf("GET en %s: %v", id, err)
 	}

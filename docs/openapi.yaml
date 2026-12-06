@@ -18,6 +18,9 @@ servers:
       port:
         default: "8001"
 paths:
+  # Todas las rutas /api/v1 exigen certificado de cliente o de administrador no
+  # revocado: 401 sin certificado, 403 con certificado de nodo (salvo reenvío con
+  # X-Dispatch-Hop igual a su propio ID) o revocado.
   /api/v1/requests:
     post:
       summary: Crear un trabajo
@@ -316,9 +319,9 @@ paths:
           description: El nodo no es el líder.
         "503":
           description: Sin líder o sin quórum.
-  /internal/admins/revocations:
+  /internal/certs/revocations:
     post:
-      summary: Revocar un certificado de administrador
+      summary: Revocar un certificado de cliente o de administrador
       description: |
         Solo con certificado de administrador no revocado, y solo en el líder. El serial
         se normaliza: mayúsculas, sin ceros a la izquierda y sin dos puntos. Un

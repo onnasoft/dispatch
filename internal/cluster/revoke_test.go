@@ -52,7 +52,7 @@ func TestRevokedAdminLosesAccessEverywhere(t *testing.T) {
 
 	// Revocación de ana por bob, en el líder.
 	body := `{"serial":"` + anaSerial + `"}`
-	if code, b, _ := doAs(t, bob, ac.peers[lid], http.MethodPost, "/internal/admins/revocations", body); code != http.StatusOK {
+	if code, b, _ := doAs(t, bob, ac.peers[lid], http.MethodPost, "/internal/certs/revocations", body); code != http.StatusOK {
 		t.Fatalf("revocar: %d %s; se esperaba 200", code, b)
 	}
 
@@ -77,7 +77,7 @@ func TestRevokedAdminLosesAccessEverywhere(t *testing.T) {
 	}
 
 	// Un serial mal formado: 400.
-	if code, _, _ := doAs(t, bob, ac.peers[lid], http.MethodPost, "/internal/admins/revocations", `{"serial":"no-hex"}`); code != http.StatusBadRequest {
+	if code, _, _ := doAs(t, bob, ac.peers[lid], http.MethodPost, "/internal/certs/revocations", `{"serial":"no-hex"}`); code != http.StatusBadRequest {
 		t.Fatalf("serial inválido: %d; se esperaba 400", code)
 	}
 
@@ -89,12 +89,12 @@ func TestRevokedAdminLosesAccessEverywhere(t *testing.T) {
 			break
 		}
 	}
-	if code, _, h := doAs(t, bob, ac.peers[follower], http.MethodPost, "/internal/admins/revocations", `{"serial":"AB"}`); code != http.StatusConflict || h.Get("X-Dispatch-Leader") == "" {
+	if code, _, h := doAs(t, bob, ac.peers[follower], http.MethodPost, "/internal/certs/revocations", `{"serial":"AB"}`); code != http.StatusConflict || h.Get("X-Dispatch-Leader") == "" {
 		t.Fatalf("revocar en follower: %d; se esperaba 409 con X-Dispatch-Leader", code)
 	}
 
 	// Un certificado de nodo no revoca: 403.
-	if code, _, _ := doAs(t, ac.clients[lid], ac.peers[lid], http.MethodPost, "/internal/admins/revocations", `{"serial":"AB"}`); code != http.StatusForbidden {
+	if code, _, _ := doAs(t, ac.clients[lid], ac.peers[lid], http.MethodPost, "/internal/certs/revocations", `{"serial":"AB"}`); code != http.StatusForbidden {
 		t.Fatalf("revocar con certificado de nodo: %d; se esperaba 403", code)
 	}
 }

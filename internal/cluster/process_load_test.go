@@ -67,7 +67,7 @@ func TestLoadProcesses(t *testing.T) {
 				via := ids[rng.Intn(len(ids))]
 				body := fmt.Sprintf(`{"method":"POST","url":"http://10.0.0.1:9/hook/%d","body":"payload-%d"}`, i, i)
 				t0 := time.Now()
-				resp, err := c.client.Post("https://"+c.procs[via].httpAddr+"/api/v1/requests", "application/json", strings.NewReader(body))
+				resp, err := c.api.Post("https://"+c.procs[via].httpAddr+"/api/v1/requests", "application/json", strings.NewReader(body))
 				d := time.Since(t0)
 				if err != nil {
 					failed.Add(1)
@@ -86,7 +86,7 @@ func TestLoadProcesses(t *testing.T) {
 				// Consulta en otro nodo, sin cabecera de token: puede llegar antes de aplicar.
 				other := ids[rng.Intn(len(ids))]
 				t1 := time.Now()
-				g, err := c.client.Get("https://" + c.procs[other].httpAddr + "/api/v1/requests/" + cr.ID)
+				g, err := c.api.Get("https://" + c.procs[other].httpAddr + "/api/v1/requests/" + cr.ID)
 				gd := time.Since(t1)
 				if err != nil {
 					failed.Add(1)

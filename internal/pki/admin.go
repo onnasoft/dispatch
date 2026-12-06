@@ -1,11 +1,7 @@
 package pki
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/pem"
 	"errors"
@@ -29,76 +25,17 @@ const AdminValidity = 180 * 24 * time.Hour
 // petición de certificado (CSR). La clave privada no sale de ese equipo: solo el
 // CSR se envía a quien opera la CA.
 func NewAdminRequest(id string) (keyPEM, csrPEM []byte, err error) {
-	if id == "" {
-		return nil, nil, errors.New("pki: el administrador necesita un identificador")
-	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, nil, err
-	}
-	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
-		Subject: pkix.Name{CommonName: id},
-	}, key)
-	if err != nil {
-		return nil, nil, err
-	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		return nil, nil, err
-	}
-	return pemEncode("EC PRIVATE KEY", keyDER), pemEncode("CERTIFICATE REQUEST", csrDER), nil
+	return newRoleRequest(id, "administrador")
 }
 
 // SignAdmin firma una petición de certificado de administrador. Comprueba la firma
 // del CSR, para que quien lo envía demuestre que posee la clave privada.
 func (a *Authority) SignAdmin(csrPEM []byte) ([]byte, error) {
-	block, _ := pemDecode(csrPEM, "CERTIFICATE REQUEST")
-	if block == nil {
-		return nil, errors.New("pki: petición de certificado PEM inválida")
-	}
-	csr, err := x509.ParseCertificateRequest(block)
-	if err != nil {
-		return nil, err
-	}
-	if err := csr.CheckSignature(); err != nil {
-		return nil, fmt.Errorf("pki: la petición no está firmada con su clave: %w", err)
-	}
-	if csr.Subject.CommonName == "" {
-		return nil, errors.New("pki: la petición no tiene nombre de administrador")
-	}
-	serial, err := randomSerial()
-	if err != nil {
-		return nil, err
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: csr.Subject.CommonName},
-		NotBefore:             time.Now().Add(-time.Minute),
-		NotAfter:              time.Now().Add(AdminValidity),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		UnknownExtKeyUsage:    []asn1.ObjectIdentifier{AdminUsage},
-		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, a.Cert, csr.PublicKey, a.Key)
-	if err != nil {
-		return nil, err
-	}
-	return pemEncode("CERTIFICATE", der), nil
+	return a.signRole(csrPEM, AdminUsage, AdminValidity, "administrador")
 }
 
 // IsAdmin dice si el certificado lleva el uso extendido de administrador.
-func IsAdmin(c *x509.Certificate) bool {
-	if c == nil {
-		return false
-	}
-	for _, oid := range c.UnknownExtKeyUsage {
-		if oid.Equal(AdminUsage) {
-			return true
-		}
-	}
-	return false
-}
+func IsAdmin(c *x509.Certificate) bool { return hasUsage(c, AdminUsage) }
 
 // LoadAdminCert lee el certificado y la clave de un administrador. Falla si el
 // certificado no es de administrador: así un certificado de nodo no se usa por

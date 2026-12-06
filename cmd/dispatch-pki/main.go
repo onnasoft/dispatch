@@ -9,6 +9,11 @@
 //	dispatch-pki admin-req  -id ana -out ./admin      # en el equipo del administrador
 //	dispatch-pki admin-sign -ca ./pki -csr ./admin/ana.csr -out ./admin/ana.pem
 //
+// Cliente de la API. Mismo flujo: la clave se queda en el equipo del cliente.
+//
+//	dispatch-pki client-req  -id app-facturas -out ./clientes
+//	dispatch-pki client-sign -ca ./pki -csr ./clientes/app-facturas.csr -out ./clientes/app-facturas.pem
+//
 // El certificado de administrador no sirve como certificado de nodo, y los nodos
 // no lo necesitan: solo necesitan ca.pem.
 //
@@ -136,6 +141,53 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Printf("certificado de administrador escrito en %s (validez %s)\n", *out, pki.AdminValidity)
+	case "client-req":
+		fs := flag.NewFlagSet("client-req", flag.ExitOnError)
+		id := fs.String("id", "", "nombre del cliente (obligatorio)")
+		out := fs.String("out", "", "directorio de salida (obligatorio)")
+		fs.Parse(os.Args[2:])
+		if *id == "" || *out == "" {
+			usage()
+		}
+		keyPEM, csrPEM, err := pki.NewClientRequest(*id)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := os.MkdirAll(*out, 0o700); err != nil {
+			log.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(*out, *id+".key"), keyPEM, 0o600); err != nil {
+			log.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(*out, *id+".csr"), csrPEM, 0o644); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("petición de cliente %s en %s (la clave .key no sale de este equipo)\n", *id, *out)
+	case "client-sign":
+		fs := flag.NewFlagSet("client-sign", flag.ExitOnError)
+		caDir := fs.String("ca", "", "directorio de la CA (obligatorio)")
+		csrFile := fs.String("csr", "", "petición de certificado (obligatorio)")
+		out := fs.String("out", "", "fichero del certificado de cliente (obligatorio)")
+		fs.Parse(os.Args[2:])
+		if *caDir == "" || *csrFile == "" || *out == "" {
+			usage()
+		}
+		ca, err := pki.LoadAuthority(*caDir)
+		if err != nil {
+			log.Fatalf("dispatch-pki: cargar la CA: %v", err)
+		}
+		csrPEM, err := os.ReadFile(*csrFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		certPEM, err := ca.SignClient(csrPEM)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := os.WriteFile(*out, certPEM, 0o644); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("certificado de cliente escrito en %s (validez %s)\n", *out, pki.ClientValidity)
 	default:
 		usage()
 	}
@@ -156,5 +208,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "     dispatch-pki node -ca DIR -id ID -ip IP[,IP] [-dns N[,N]] -out DIR")
 	fmt.Fprintln(os.Stderr, "     dispatch-pki admin-req -id NOMBRE -out DIR")
 	fmt.Fprintln(os.Stderr, "     dispatch-pki admin-sign -ca DIR -csr FICHERO -out FICHERO")
+	fmt.Fprintln(os.Stderr, "     dispatch-pki client-req -id NOMBRE -out DIR")
+	fmt.Fprintln(os.Stderr, "     dispatch-pki client-sign -ca DIR -csr FICHERO -out FICHERO")
 	os.Exit(2)
 }

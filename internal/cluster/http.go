@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -77,10 +78,10 @@ func NewAPI(node *Node, opt APIOptions) *API {
 // Handler devuelve el enrutador HTTP.
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/v1/requests", a.createRequest)
-	mux.HandleFunc("GET /api/v1/requests/{id}", a.getRequest)
-	mux.HandleFunc("GET /api/v1/requests/{id}/result", a.getResult)
-	mux.HandleFunc("POST /api/v1/requests/{id}/cancel", a.cancelRequest)
+	mux.HandleFunc("POST /api/v1/requests", a.clientOnly(a.createRequest))
+	mux.HandleFunc("GET /api/v1/requests/{id}", a.clientOnly(a.getRequest))
+	mux.HandleFunc("GET /api/v1/requests/{id}/result", a.clientOnly(a.getResult))
+	mux.HandleFunc("POST /api/v1/requests/{id}/cancel", a.clientOnly(a.cancelRequest))
 	// Solo para los peers: exigen un certificado de la CA del cluster (mTLS).
 	mux.HandleFunc("PUT /internal/blobs/{sha}", peerOnly(a.receiveBlob))
 	mux.HandleFunc("GET /internal/blobs/{sha}", peerOnly(a.serveBlob))
@@ -90,7 +91,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/members", a.adminOnly(a.listMembers))
 	mux.HandleFunc("POST /internal/members", a.adminOnly(a.addMember))
 	mux.HandleFunc("DELETE /internal/members/{id}", a.adminOnly(a.removeMember))
-	mux.HandleFunc("POST /internal/admins/revocations", a.adminOnly(a.revokeAdmin))
+	mux.HandleFunc("POST /internal/certs/revocations", a.adminOnly(a.revokeCert))
 	// Métricas: solo para quien tiene certificado de nodo (scrapers incluidos).
 	mux.HandleFunc("GET /metrics", peerOnly(a.node.Metrics().Handler().ServeHTTP))
 	return a.instrument(mux)
@@ -226,6 +227,45 @@ func (a *API) writeMembershipError(w http.ResponseWriter, err error) {
 	}
 }
 
+// clientOnly protege la API pública. Acepta certificados de cliente y de
+// administrador no revocados. Sin certificado: 401. Un certificado de nodo, aunque
+// sea de la misma CA, recibe 403: un nodo no es un cliente de la API. La API pública
+// no pide certificado en el TLS, así que la comprobación vive aquí.
+func (a *API) clientOnly(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+			writeError(w, http.StatusUnauthorized, "se requiere certificado de cliente")
+			return
+		}
+		leaf := r.TLS.VerifiedChains[0][0]
+		if !pki.IsClient(leaf) && !pki.IsAdmin(leaf) {
+			// Un nodo solo llega a /api/v1 para reenviar una petición de cliente al líder.
+			// Lo demuestra con su certificado de nodo (uso de servidor, que los de cliente
+			// no llevan) y con la cabecera de salto, que debe ser su propio ID.
+			if !isNodeCert(leaf) || r.Header.Get(hopHeader) != leaf.Subject.CommonName {
+				writeError(w, http.StatusForbidden, "el certificado no es de cliente de la API")
+				return
+			}
+		}
+		if a.node.Machine().CertRevoked(pki.CertSerial(leaf)) {
+			writeError(w, http.StatusForbidden, "certificado revocado")
+			return
+		}
+		h(w, r)
+	}
+}
+
+// isNodeCert dice si el certificado es de nodo: lleva el uso de servidor, que los
+// certificados de cliente y de administrador no llevan.
+func isNodeCert(c *x509.Certificate) bool {
+	for _, u := range c.ExtKeyUsage {
+		if u == x509.ExtKeyUsageServerAuth {
+			return true
+		}
+	}
+	return false
+}
+
 // adminOnly exige un certificado de administrador no revocado. Un certificado de
 // nodo, aunque sea de la misma CA, recibe 403: cambiar la membresía no es un
 // privilegio de nodo. La revocación se consulta en el estado local, así que un
@@ -241,7 +281,7 @@ func (a *API) adminOnly(h http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusForbidden, "se requiere certificado de administrador")
 			return
 		}
-		if a.node.Machine().AdminRevoked(pki.CertSerial(leaf)) {
+		if a.node.Machine().CertRevoked(pki.CertSerial(leaf)) {
 			writeError(w, http.StatusForbidden, "certificado de administrador revocado")
 			return
 		}
@@ -249,9 +289,9 @@ func (a *API) adminOnly(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// revokeAdmin revoca el serial de un certificado de administrador. Solo el líder
+// revokeCert revoca el serial de un certificado de administrador. Solo el líder
 // propone; un follower responde 409 con el líder, como en la membresía.
-func (a *API) revokeAdmin(w http.ResponseWriter, r *http.Request) {
+func (a *API) revokeCert(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Serial string `json:"serial"`
 	}
@@ -264,7 +304,7 @@ func (a *API) revokeAdmin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := a.node.RevokeAdmin(serial, a.opt.Timeout); err != nil {
+	if err := a.node.RevokeCert(serial, a.opt.Timeout); err != nil {
 		a.writeMembershipError(w, err)
 		return
 	}

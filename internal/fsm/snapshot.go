@@ -17,7 +17,7 @@ type snapshotDoc struct {
 	Jobs    []Job            `json:"jobs"`
 	Keys    []snapshotKey    `json:"keys"`
 	Members []snapshotMember `json:"members,omitempty"`
-	Revoked []string         `json:"revoked_admins,omitempty"`
+	Revoked []string         `json:"revoked_certs,omitempty"`
 }
 
 type snapshotMember struct {
@@ -65,7 +65,7 @@ func (s *State) EncodeSnapshot() ([]byte, error) {
 	for _, id := range memberIDs {
 		doc.Members = append(doc.Members, snapshotMember{ID: id, HTTPAddr: s.members[id]})
 	}
-	doc.Revoked = s.RevokedAdmins()
+	doc.Revoked = s.RevokedCerts()
 	return json.Marshal(doc)
 }
 
@@ -103,7 +103,7 @@ func DecodeSnapshot(b []byte) (*State, error) {
 		}
 	}
 	for _, serial := range doc.Revoked {
-		if err := s.revokeAdmin(RevokeAdmin{Serial: serial}); err != nil {
+		if err := s.revokeCert(RevokeCert{Serial: serial}); err != nil {
 			return nil, fmt.Errorf("snapshot: %w", err)
 		}
 	}

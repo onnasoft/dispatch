@@ -95,8 +95,8 @@ func (s *State) Apply(cmd Command) (ApplyResult, error) {
 		return ApplyResult{}, s.purgeKeys(c)
 	case RegisterMember:
 		return ApplyResult{}, s.registerMember(c)
-	case RevokeAdmin:
-		return ApplyResult{}, s.revokeAdmin(c)
+	case RevokeCert:
+		return ApplyResult{}, s.revokeCert(c)
 	default:
 		return ApplyResult{}, fmt.Errorf("%w: tipo %T", ErrInvalidCommand, cmd)
 	}

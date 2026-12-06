@@ -278,7 +278,21 @@ Si el cliente envía `Idempotency-Key`, un reintento de creación devuelve el mi
 
 El contrato completo está en [`docs/openapi.yaml`](docs/openapi.yaml). Lo que sigue es el resumen; si algo no coincide, manda el código y el OpenAPI.
 
-Todo va por HTTPS. La API de clientes no tiene autenticación todavía (decisión temporal, sección 11).
+Todo va por HTTPS y la API exige un certificado de cliente de la CA del cluster. Sin certificado responde `401`; con certificado de nodo, `403` (un nodo solo entra para reenviar, ver más abajo); con certificado revocado, `403`. Los certificados de cliente se emiten con `dispatch-pki client-req` y `client-sign`, igual que los de administrador (ver «Certificados de cliente»).
+
+Para operar desde la línea de comandos está `dispatchctl`, que sustituye a los `curl`:
+
+```
+export DISPATCHCTL_URL=https://n1.internal:8443,https://n2.internal:8443,https://n3.internal:8443  # si el primero no es el líder, prueba el siguiente
+export DISPATCHCTL_CA=pki/ca.pem
+export DISPATCHCTL_CERT=clientes/app-facturas.pem
+export DISPATCHCTL_KEY=clientes/app-facturas.key
+
+dispatchctl submit peticion.json          # imprime el id e índice para leer tras la escritura
+dispatchctl status -min-index 42 <id>
+dispatchctl result -o salida.bin <id>
+dispatchctl cancel <id>
+```
 
 ### Crear trabajo
 
@@ -364,7 +378,15 @@ Cancela un trabajo `pending` o `processing`. Responde `202` con `{ "id", "status
 
 ### Administración del cluster
 
-La alta y baja de nodos se hacen por HTTP, bajo `/internal/members`, con **certificado de administrador** (no de nodo):
+La alta y baja de nodos se hacen por HTTP, bajo `/internal/members`, con **certificado de administrador** (no de nodo). Con `dispatchctl` (las variables `DISPATCHCTL_*` apuntan al certificado de administrador):
+
+```
+dispatchctl members
+dispatchctl add-member -id n4 -address 10.0.0.4:7000
+dispatchctl remove-member -id n4
+```
+
+Por HTTP directo:
 
 - `GET /internal/members`: lista los votantes según Raft.
 - `POST /internal/members` con `{"id", "address"}`: añade un votante. Responde `200`.
@@ -372,23 +394,39 @@ La alta y baja de nodos se hacen por HTTP, bajo `/internal/members`, con **certi
 
 Solo el líder puede cambiar la membresía. Un follower responde `409` con la cabecera `X-Dispatch-Leader`. Si no hay quórum, `503` con `Retry-After`.
 
-Un certificado de administrador lleva un uso extendido propio (`pki.AdminUsage`). Un certificado de nodo de la misma CA recibe `403`. Sin certificado, `401`. El administrador genera su clave en su equipo con `dispatch-pki admin-req` y solo envía la petición; la CA la firma con `dispatch-pki admin-sign`. La validez es de 180 días. El OID de `AdminUsage` es de ejemplo: en un despliegue real se sustituye por uno propio antes de emitir certificados.
+Un certificado de administrador lleva un uso extendido propio (`pki.AdminUsage`). Un certificado de nodo de la misma CA recibe `403`. Sin certificado, `401`. El administrador genera su clave en su equipo con `dispatch-pki admin-req` y solo envía la petición; la CA la firma con `dispatch-pki admin-sign`. La validez es de 180 días. Los OID de `AdminUsage` y `ClientUsage` son de ejemplo: en un despliegue real se sustituyen por uno propio antes de emitir certificados.
 
-**Revocar un administrador.** Un administrador válido revoca el certificado de otro. El comando lo hace el líder, así que un follower responde `409` con la cabecera `X-Dispatch-Leader`:
+### Certificados de cliente
+
+Cada cliente de la API tiene su propio certificado, con el uso extendido `pki.ClientUsage` y validez de un año. Igual que el de administrador, la clave se genera en el equipo del cliente y solo viaja la petición:
 
 ```
-# serial del certificado a revocar
-openssl x509 -in admin/ana.pem -noout -serial
-
-# revocar, desde un administrador válido, contra el líder
-curl --cert admin/ana.pem --key admin/ana.key --cacert pki/ca.pem \
-     -X POST https://<líder>/internal/admins/revocations \
-     -d '{"serial":"<serial>"}'
+dispatch-pki client-req  -id app-facturas -out ./clientes      # en el equipo del cliente
+dispatch-pki client-sign -ca ./pki -csr ./clientes/app-facturas.csr -out ./clientes/app-facturas.pem
 ```
 
-El serial se guarda normalizado: mayúsculas, sin ceros a la izquierda y sin los dos puntos de `openssl`. Un serial mal formado responde `400`. La revocación es un comando de Raft (`RevokeAdmin`): entra en el snapshot y todos los nodos la aplican igual. Un certificado revocado recibe `403` en las rutas de administración.
+Quién puede llamar a cada ruta:
 
-Un nodo que aún no ha aplicado la revocación puede aceptar al administrador revocado hasta aplicarla. La ventana es la que tarde el nodo en ponerse al día.
+| Certificado | `/api/v1` | `/internal/members`, `/internal/certs/revocations` | `/internal/*` de nodo, `/metrics` |
+|---|---|---|---|
+| Ninguno | `401` | `401` | `401` |
+| Nodo (misma CA) | `403` (salvo reenvío legítimo entre nodos) | `403` | acceso |
+| Cliente | acceso | `403` | `403` |
+| Administrador | acceso | acceso | `403` |
+| Revocado | `403` | `403` | `403` |
+
+Un nodo solo entra en `/api/v1` para reenviar una petición de cliente al líder. Para eso debe presentar su certificado de nodo (uso de servidor) y poner en la cabecera `X-Dispatch-Hop` su propio ID. Si la cabecera trae otro ID, `403`: un nodo no puede hacerse pasar por otro. El líder que recibe un reenvío no lo reenvía otra vez.
+
+**Revocar un certificado.** Sirve para administradores y para clientes. Un administrador válido revoca el certificado que haga falta:
+
+```
+dispatchctl revoke -target-cert clientes/app-facturas.pem
+dispatchctl revoke -serial 490EA06CC1DC638672B33510E423057E
+```
+
+El serial se guarda normalizado: mayúsculas, sin ceros a la izquierda y sin los dos puntos de `openssl`. Un serial mal formado responde `400`. La ruta es `POST /internal/certs/revocations` (solo administrador, solo el líder: un follower responde `409` con `X-Dispatch-Leader`). La revocación es un comando de Raft (`RevokeCert`): entra en el snapshot y todos los nodos la aplican igual. Un certificado revocado recibe `403` en la API de clientes y en las rutas de administración.
+
+Un nodo que aún no ha aplicado la revocación puede aceptar el certificado revocado hasta aplicarla. La ventana es la que tarde el nodo en ponerse al día.
 
 **Direcciones HTTP de los miembros.** Cada nodo se anuncia al cluster al arrancar con `PUT /internal/nodes/{id}/http`, usando su propio certificado: el nombre común del certificado debe coincidir con el `{id}` de la ruta, si no responde `403`. El líder propone el comando `RegisterMember`, que guarda la dirección en la FSM y en los snapshots. Un nodo que se une no necesita que nadie edite `-peers` en los demás: los demás aprenden su dirección del log.
 
@@ -456,7 +494,7 @@ No hay modo en claro. `dispatchd` no arranca sin certificados.
 
 - **Raft**: mTLS con TLS 1.3. Cada conexión, en los dos sentidos, presenta un certificado de la CA del cluster. Un nodo ajeno no puede unirse ni recibir tráfico de raft (`TestForeignCertificateCannotJoin`).
 - **Endpoints internos** (`/internal/blobs`, `/internal/keyring`, `/internal/status`): exigen certificado de nodo verificado por la CA. Sin él responden `401` (`TestInternalRoutesRequireNodeCertificate`). El reenvío entre nodos y la replicación de blobs usan el mismo mTLS.
-- **API de clientes** (`/api/v1`): HTTPS, sin autenticación de cliente, como se decidió. Cualquiera que llegue al puerto puede crear trabajos o leer su estado. El puerto debe quedar en una red privada hasta que haya autenticación de clientes (pendiente, decisión del responsable del proyecto).
+- **API de clientes** (`/api/v1`): exige certificado de cliente o de administrador, verificado contra la CA y no revocado (`TestPublicAPIRequiresClientCertificate`, `TestRevokedClientLosesAccessEverywhere`). Un nodo solo entra para reenviar, y solo con su propio ID en la cabecera de salto (`TestNodeCannotImpersonateAnotherNodeOnForward`). La autenticación es por certificado: no hay tokens ni claves de API. Un certificado de cliente filtrado se revoca con `dispatchctl revoke`; la ventana sobre nodos atrasados es la descrita en la sección 9.
 
 Certificados: `dispatch-pki` genera una CA y un certificado por nodo, con IP y nombre en la SAN. La clave de la CA (`ca.key`) debe guardarse fuera de los nodos: quien la tenga puede emitir certificados de nodo.
 

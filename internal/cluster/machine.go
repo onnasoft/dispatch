@@ -190,11 +190,11 @@ func (s *machineSnapshot) Persist(sink raft.SnapshotSink) error {
 
 func (s *machineSnapshot) Release() {}
 
-// AdminRevoked dice si un serial de administrador está revocado en el estado local.
-func (m *Machine) AdminRevoked(serial string) bool {
+// CertRevoked dice si un serial de administrador está revocado en el estado local.
+func (m *Machine) CertRevoked(serial string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.state.AdminRevoked(serial)
+	return m.state.CertRevoked(serial)
 }
 
 // HTTPAddrs devuelve las direcciones HTTP registradas de los miembros.

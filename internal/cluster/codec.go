@@ -40,8 +40,8 @@ func encodeCommand(c fsm.Command) ([]byte, error) {
 		name = "PurgeKeys"
 	case fsm.RegisterMember:
 		name = "RegisterMember"
-	case fsm.RevokeAdmin:
-		name = "RevokeAdmin"
+	case fsm.RevokeCert:
+		name = "RevokeCert"
 	default:
 		return nil, fmt.Errorf("%w: tipo %T", fsm.ErrInvalidCommand, c)
 	}
@@ -79,8 +79,8 @@ func decodeCommand(b []byte) (fsm.Command, error) {
 		return decodeAs[fsm.PurgeKeys](e.Body)
 	case "RegisterMember":
 		return decodeAs[fsm.RegisterMember](e.Body)
-	case "RevokeAdmin":
-		return decodeAs[fsm.RevokeAdmin](e.Body)
+	case "RevokeCert":
+		return decodeAs[fsm.RevokeCert](e.Body)
 	}
 	return nil, fmt.Errorf("%w: comando %q", fsm.ErrInvalidCommand, e.Type)
 }

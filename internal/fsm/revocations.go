@@ -6,15 +6,15 @@ import (
 	"strings"
 )
 
-// RevokeAdmin marca como revocado el serial de un certificado de administrador.
+// RevokeCert marca como revocado el serial de un certificado de certificado de cliente o administrador.
 // El serial va normalizado (mayúsculas hexadecimales, sin ceros a la izquierda).
 // Un certificado revocado deja de dar acceso a las rutas de administración, en
 // todos los nodos, a partir de la entrada que lo revoca.
-type RevokeAdmin struct {
+type RevokeCert struct {
 	Serial string
 }
 
-func (RevokeAdmin) isCommand() {}
+func (RevokeCert) isCommand() {}
 
 // validSerial comprueba que el serial ya esté normalizado.
 func validSerial(s string) bool {
@@ -29,7 +29,7 @@ func validSerial(s string) bool {
 	return true
 }
 
-func (s *State) revokeAdmin(c RevokeAdmin) error {
+func (s *State) revokeCert(c RevokeCert) error {
 	if !validSerial(c.Serial) {
 		return fmt.Errorf("%w: serial %q no normalizado", ErrInvalidCommand, c.Serial)
 	}
@@ -37,14 +37,14 @@ func (s *State) revokeAdmin(c RevokeAdmin) error {
 	return nil
 }
 
-// AdminRevoked dice si un serial de administrador está revocado.
-func (s *State) AdminRevoked(serial string) bool {
+// CertRevoked dice si un serial de certificado de cliente o administrador está revocado.
+func (s *State) CertRevoked(serial string) bool {
 	_, ok := s.revoked[serial]
 	return ok
 }
 
-// RevokedAdmins devuelve los seriales revocados, ordenados.
-func (s *State) RevokedAdmins() []string {
+// RevokedCerts devuelve los seriales revocados, ordenados.
+func (s *State) RevokedCerts() []string {
 	out := make([]string, 0, len(s.revoked))
 	for k := range s.revoked {
 		out = append(out, k)
