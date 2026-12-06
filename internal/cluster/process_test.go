@@ -28,19 +28,27 @@ type proceso struct {
 	// peers, si no está vacío, sustituye a los peers del cluster en el arranque.
 	// Lo usa un nodo nuevo que se une: sus semillas son las del cluster más él mismo.
 	peers string
+	// Los demás nodos llegan a este proceso por estas direcciones, que son proxies de
+	// latencia. El proceso escucha en raftAddr y httpAddr, sus puertos reales.
+	advRaft   string
+	advHTTP   string
+	raftProxy *latencyProxy
+	httpProxy *latencyProxy
 }
 
 type cluster3 struct {
-	t      *testing.T
-	root   string
-	bin    string
-	peers  string
-	key    string               // keyring de cifrado compartido por los tres nodos
-	ca     string               // certificado de la CA del cluster
-	certs  map[string][2]string // id -> {certificado, clave} de cada nodo
-	procs  map[string]*proceso
-	order  []string
-	client *http.Client
+	t    *testing.T
+	root string
+	bin  string
+	// heartbeat es el -heartbeat de los procesos. El lease del líder es la mitad.
+	heartbeat string
+	peers     string
+	key       string               // keyring de cifrado compartido por los tres nodos
+	ca        string               // certificado de la CA del cluster
+	certs     map[string][2]string // id -> {certificado, clave} de cada nodo
+	procs     map[string]*proceso
+	order     []string
+	client    *http.Client
 }
 
 // buildDispatchd compila el binario una vez por prueba.
@@ -63,12 +71,32 @@ func (c *cluster3) allocate(dataRoot string) {
 	var peers []string
 	for _, id := range c.order {
 		p := c.procs[id]
-		p.raftAddr = freeAddr(c.t)
-		p.httpAddr = freeAddr(c.t)
+		c.bindNode(p)
 		p.dir = filepath.Join(dataRoot, id)
-		peers = append(peers, fmt.Sprintf("%s=%s@%s", id, p.raftAddr, p.httpAddr))
+		peers = append(peers, fmt.Sprintf("%s=%s@%s", id, p.advRaft, p.advHTTP))
 	}
 	c.peers = strings.Join(peers, ",")
+}
+
+// bindNode reserva los puertos reales del proceso y los proxies de latencia por los
+// que se le alcanza. Los demás nodos usan solo las direcciones de los proxies.
+func (c *cluster3) bindNode(p *proceso) {
+	p.raftAddr = freeAddr(c.t)
+	p.httpAddr = freeAddr(c.t)
+	p.raftProxy = newLatencyProxy(c.t, p.raftAddr)
+	p.httpProxy = newLatencyProxy(c.t, p.httpAddr)
+	p.advRaft = p.raftProxy.Addr()
+	p.advHTTP = p.httpProxy.Addr()
+}
+
+// latency fija el retraso en todos los canales de los nodos.
+func (c *cluster3) latency(d time.Duration) {
+	for _, p := range c.procs {
+		if p.raftProxy != nil {
+			p.raftProxy.setDelay(d)
+			p.httpProxy.setDelay(d)
+		}
+	}
 }
 
 // peersOf devuelve el -peers con el que arranca un nodo.
@@ -147,10 +175,11 @@ func freeAddr(t *testing.T) string {
 func newCluster3(t *testing.T) *cluster3 {
 	t.Helper()
 	c := &cluster3{
-		t:     t,
-		bin:   buildDispatchd(t),
-		procs: map[string]*proceso{},
-		certs: map[string][2]string{},
+		t:         t,
+		bin:       buildDispatchd(t),
+		heartbeat: "100ms",
+		procs:     map[string]*proceso{},
+		certs:     map[string][2]string{},
 	}
 	root := t.TempDir()
 
@@ -222,8 +251,8 @@ func (c *cluster3) start(id string) {
 	c.t.Helper()
 	p := c.procs[id]
 	args := []string{
-		"-id", id, "-data", p.dir, "-raft", p.raftAddr, "-http", p.httpAddr,
-		"-peers", peersOf(c, p), "-heartbeat", "100ms", "-timeout", "3s",
+		"-id", id, "-data", p.dir, "-raft", p.raftAddr, "-http", p.httpAddr, "-advertise", p.advHTTP,
+		"-peers", peersOf(c, p), "-heartbeat", c.heartbeat, "-timeout", "3s",
 		"-key-file", c.keyPath(id),
 		"-cert", c.certs[id][0], "-cert-key", c.certs[id][1], "-ca", c.ca,
 	}

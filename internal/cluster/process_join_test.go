@@ -76,19 +76,15 @@ func addNode(t *testing.T, c *cluster3, id string) *proceso {
 	if err := os.WriteFile(c.keyPath(id), keyBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p := &proceso{
-		id:       id,
-		raftAddr: freeAddr(c.t),
-		httpAddr: freeAddr(c.t),
-		dir:      filepath.Join(c.root, "join", id),
-	}
-	p.peers = c.peers + fmt.Sprintf(",%s=%s@%s", id, p.raftAddr, p.httpAddr)
+	p := &proceso{id: id, dir: filepath.Join(c.root, "join", id)}
+	c.bindNode(p)
+	p.peers = c.peers + fmt.Sprintf(",%s=%s@%s", id, p.advRaft, p.advHTTP)
 	c.procs[id] = p
 	c.order = append(c.order, id)
 	c.start(id)
 
 	lid := c.waitLeader(20 * time.Second)
-	body := fmt.Sprintf(`{"id":%q,"address":%q}`, id, p.raftAddr)
+	body := fmt.Sprintf(`{"id":%q,"address":%q}`, id, p.advRaft)
 	if code, b := adminDoProc(t, c, ca, c.procs[lid].httpAddr, http.MethodPost, "/internal/members", body); code != http.StatusOK {
 		t.Fatalf("AddVoter(%s): %d %s", id, code, b)
 	}
@@ -96,7 +92,7 @@ func addNode(t *testing.T, c *cluster3, id string) *proceso {
 	c.eventually(30*time.Second, id+": la dirección aparece en el log de todos", func() bool {
 		for _, nid := range c.running() {
 			s, err := c.status(nid)
-			if err != nil || s.HTTPAddrs[id] != p.httpAddr {
+			if err != nil || s.HTTPAddrs[id] != p.advHTTP {
 				return false
 			}
 		}
