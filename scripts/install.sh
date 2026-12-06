@@ -124,8 +124,9 @@ echo "Dispatch $VERSION instalado en $BIN."
 cat <<MSG
 
 Siguientes pasos (una vez por nodo):
-  1. Copiar a /etc/dispatch/<nodo>/: cert.pem, cert.key (0600), ca.pem, keyring.json (0600).
-     Dueño: root:dispatch, lectura para el grupo.
+  1. Crear /etc/dispatch/<nodo>/ (root:dispatch, 0750) y copiar ahí:
+       cert.pem, ca.pem            root:dispatch, 0640
+       cert.key, keyring.json      dispatch:dispatch, 0600  (dispatchd rechaza el keyring si no es 0600)
   2. Crear /etc/dispatch/<nodo>.env a partir de /etc/dispatch/examples/nodo.env.example.
   3. systemctl enable --now dispatchd@<nodo>
 
