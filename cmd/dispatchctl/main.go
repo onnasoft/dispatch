@@ -34,6 +34,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -172,6 +173,8 @@ func main() {
 		err = removeMember(args)
 	case "revoke":
 		err = revoke(args)
+	case "rotate":
+		err = rotate(args)
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -375,6 +378,74 @@ func revoke(args []string) error {
 	return nil
 }
 
+// rotate emite un certificado nuevo para el mismo cliente y revoca el anterior, en un
+// solo comando. Lee el certificado actual para saber el nombre del cliente y el serial
+// a revocar. Orden: emitir y escribir el nuevo; después revocar el viejo. Si la
+// revocación falla, el nuevo ya está escrito y el viejo sigue válido: se reintenta
+// con `dispatchctl revoke -target-cert`.
+//
+// Necesita la CA (-ca-dir, con ca.key) y un certificado de administrador (-cert, -key).
+func rotate(args []string) error {
+	fs := flag.NewFlagSet("rotate", flag.ExitOnError)
+	c := comun(fs)
+	actual := fs.String("target-cert", "", "certificado de cliente a rotar (obligatorio)")
+	caDir := fs.String("ca-dir", "", "directorio de la CA con ca.key (obligatorio)")
+	out := fs.String("out", "", "directorio de salida (por defecto, el del certificado actual)")
+	fs.Parse(args)
+	if *actual == "" || *caDir == "" {
+		return fmt.Errorf("uso: dispatchctl rotate -target-cert ACTUAL.pem -ca-dir DIR [-out DIR] -cert ADMIN.pem -key ADMIN.key -url ...")
+	}
+	pemActual, err := os.ReadFile(*actual)
+	if err != nil {
+		return err
+	}
+	viejo, err := pki.ParseCertPEM(pemActual)
+	if err != nil {
+		return err
+	}
+	if !pki.IsClient(viejo) {
+		return fmt.Errorf("%s no es un certificado de cliente", *actual)
+	}
+	nombre := viejo.Subject.CommonName
+	serialViejo := pki.CertSerial(viejo)
+
+	if err := c.preparar(); err != nil {
+		return err
+	}
+	ca, err := pki.LoadAuthority(*caDir)
+	if err != nil {
+		return fmt.Errorf("cargar la CA: %w", err)
+	}
+	keyPEM, csrPEM, err := pki.NewClientRequest(nombre)
+	if err != nil {
+		return err
+	}
+	certPEM, err := ca.SignClient(csrPEM)
+	if err != nil {
+		return err
+	}
+	dir := *out
+	if dir == "" {
+		dir = filepath.Dir(*actual)
+	}
+	sello := time.Now().UTC().Format("20060102T150405Z")
+	base := filepath.Join(dir, nombre+"-"+sello)
+	if err := os.WriteFile(base+".key", keyPEM, 0o600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(base+".pem", certPEM, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("certificado nuevo: %s.pem (y su clave %s.key)\n", base, base)
+
+	cuerpo, _ := json.Marshal(map[string]string{"serial": serialViejo})
+	if _, _, err := c.llamar(http.MethodPost, "/internal/certs/revocations", cuerpo, nil); err != nil {
+		return fmt.Errorf("el certificado nuevo está listo, pero no se revocó el anterior (%s): %w. Reintenta con: dispatchctl revoke -target-cert %s", serialViejo, err, *actual)
+	}
+	fmt.Printf("certificado anterior revocado (serial %s)\n", serialViejo)
+	return nil
+}
+
 func usage() {
 	fmt.Fprintln(os.Stderr, `uso: dispatchctl <comando> [flags] [argumentos]
 
@@ -389,6 +460,7 @@ Administración (certificado de administrador):
   add-member -id ID -address HOST:PUERTO
   remove-member -id ID
   revoke -serial SERIAL | -target-cert FICHERO.pem
+  rotate -target-cert ACTUAL.pem -ca-dir DIR [-out DIR]   (emite el nuevo y revoca el anterior)
 
 Conexión: -url, -ca, -cert, -key, o DISPATCHCTL_URL, DISPATCHCTL_CA, DISPATCHCTL_CERT, DISPATCHCTL_KEY.`)
 	os.Exit(2)

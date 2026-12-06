@@ -405,6 +405,14 @@ dispatch-pki client-req  -id app-facturas -out ./clientes      # en el equipo de
 dispatch-pki client-sign -ca ./pki -csr ./clientes/app-facturas.csr -out ./clientes/app-facturas.pem
 ```
 
+Para rotar un certificado de cliente, un solo comando emite el nuevo, lo escribe y revoca el anterior. Se ejecuta en la máquina de la CA, con un certificado de administrador:
+
+```
+dispatchctl rotate -target-cert clientes/app-facturas.pem -ca-dir pki/ca
+```
+
+El orden es: emitir y escribir el nuevo, y luego revocar el serial del anterior. Si la revocación falla, el nuevo ya está escrito y el anterior sigue válido; el comando indica cómo reintentar con `dispatchctl revoke`. La clave nueva se genera y se queda en esa máquina: hay que entregarla al cliente por un canal seguro.
+
 Quién puede llamar a cada ruta:
 
 | Certificado | `/api/v1` | `/internal/members`, `/internal/certs/revocations` | `/internal/*` de nodo, `/metrics` |
