@@ -25,6 +25,9 @@ type proceso struct {
 	dir      string
 	logPath  string
 	cmd      *exec.Cmd
+	// peers, si no está vacío, sustituye a los peers del cluster en el arranque.
+	// Lo usa un nodo nuevo que se une: sus semillas son las del cluster más él mismo.
+	peers string
 }
 
 type cluster3 struct {
@@ -66,6 +69,14 @@ func (c *cluster3) allocate(dataRoot string) {
 		peers = append(peers, fmt.Sprintf("%s=%s@%s", id, p.raftAddr, p.httpAddr))
 	}
 	c.peers = strings.Join(peers, ",")
+}
+
+// peersOf devuelve el -peers con el que arranca un nodo.
+func peersOf(c *cluster3, p *proceso) string {
+	if p.peers != "" {
+		return p.peers
+	}
+	return c.peers
 }
 
 // startAll arranca los tres nodos. Si alguno no consigue enlazar sus puertos
@@ -212,7 +223,7 @@ func (c *cluster3) start(id string) {
 	p := c.procs[id]
 	args := []string{
 		"-id", id, "-data", p.dir, "-raft", p.raftAddr, "-http", p.httpAddr,
-		"-peers", c.peers, "-heartbeat", "100ms", "-timeout", "3s",
+		"-peers", peersOf(c, p), "-heartbeat", "100ms", "-timeout", "3s",
 		"-key-file", c.keyPath(id),
 		"-cert", c.certs[id][0], "-cert-key", c.certs[id][1], "-ca", c.ca,
 	}

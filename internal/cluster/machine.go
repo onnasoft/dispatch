@@ -190,6 +190,13 @@ func (s *machineSnapshot) Persist(sink raft.SnapshotSink) error {
 
 func (s *machineSnapshot) Release() {}
 
+// HTTPAddrs devuelve las direcciones HTTP registradas de los miembros.
+func (m *Machine) HTTPAddrs() map[string]string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.state.HTTPAddrs()
+}
+
 // Counts devuelve cuántos trabajos hay pendientes y en proceso en el estado local.
 func (m *Machine) Counts() (pending, processing int) {
 	m.mu.RLock()

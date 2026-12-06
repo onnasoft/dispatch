@@ -284,6 +284,38 @@ paths:
                 $ref: "#/components/schemas/StatusResponse"
         "401":
           description: Sin certificado de nodo.
+  /internal/nodes/{id}/http:
+    parameters:
+      - $ref: "#/components/parameters/MemberID"
+    put:
+      summary: Anunciar la dirección HTTP de un nodo
+      description: |
+        Solo con certificado de nodo, y solo para el propio nodo: el nombre común del
+        certificado debe coincidir con {id}. Lo acepta el líder; un follower responde
+        409. El nodo reintenta con sus semillas hasta conseguirlo.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address]
+              additionalProperties: false
+              properties:
+                address: {type: string, description: 'host:puerto alcanzable por los demás nodos'}
+      responses:
+        "200":
+          description: Dirección registrada en el log.
+        "400":
+          description: Cuerpo inválido.
+        "401":
+          description: Sin certificado de nodo.
+        "403":
+          description: El certificado no pertenece a ese nodo.
+        "409":
+          description: El nodo no es el líder.
+        "503":
+          description: Sin líder o sin quórum.
   /internal/members:
     get:
       summary: Miembros del cluster según Raft
@@ -461,6 +493,10 @@ components:
           type: integer
         digest:
           type: string
+        http_addrs:
+          type: object
+          additionalProperties: {type: string}
+          description: Direcciones HTTP de los miembros registradas en el log, por ID.
           description: Hash del estado completo. Dos nodos con el mismo digest están convergidos.
         raft:
           type: object

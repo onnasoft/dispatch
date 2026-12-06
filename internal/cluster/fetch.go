@@ -1,12 +1,15 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"time"
 
 	"github.com/hashicorp/raft"
 	"github.com/onnasoft/dispatch/internal/storage"
@@ -92,4 +95,43 @@ func FetchKeyring(ctx context.Context, client *http.Client, peers map[raft.Serve
 		}
 	}
 	return nil, ErrKeyUnavailable
+}
+
+// RegisterSelf anuncia la dirección HTTP de este nodo al cluster. Prueba las
+// semillas en orden hasta que el líder la acepte, y reintenta cada 500 ms hasta que
+// ctx termine. Solo acepta el líder: los followers responden 409 y se prueba el
+// siguiente.
+func RegisterSelf(ctx context.Context, client *http.Client, seeds map[raft.ServerID]string, self raft.ServerID, httpAddr string) error {
+	ids := make([]string, 0, len(seeds))
+	for id := range seeds {
+		ids = append(ids, string(id))
+	}
+	sort.Strings(ids)
+	body, err := json.Marshal(map[string]string{"address": httpAddr})
+	if err != nil {
+		return err
+	}
+	for {
+		for _, id := range ids {
+			addr := seeds[raft.ServerID(id)]
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, "https://"+addr+"/internal/nodes/"+string(self)+"/http", bytes.NewReader(body))
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				continue
+			}
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("cluster: no se registró la dirección de %s: %w", self, ctx.Err())
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }

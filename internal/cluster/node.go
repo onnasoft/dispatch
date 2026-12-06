@@ -359,6 +359,13 @@ func (n *Node) ProposeIndex(cmd fsm.Command, timeout time.Duration) (fsm.ApplyRe
 	return resp.Result, f.Index(), resp.Err
 }
 
+// RegisterMember propone la dirección HTTP de un miembro. Solo debe llamarlo la
+// capa HTTP tras comprobar que el certificado pertenece a ese miembro.
+func (n *Node) RegisterMember(id, httpAddr string, timeout time.Duration) error {
+	_, err := n.Propose(fsm.RegisterMember{ID: id, HTTPAddr: httpAddr}, timeout)
+	return err
+}
+
 // AppliedIndex devuelve el último índice del log aplicado al estado de este nodo.
 // No es el índice de raft: raft lo avanza al entregar el lote a la FSM.
 func (n *Node) AppliedIndex() uint64 { return n.machine.Applied() }

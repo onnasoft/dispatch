@@ -31,6 +31,7 @@ func main() {
 		dataDir   = flag.String("data", "", "directorio de datos (obligatorio)")
 		raftAddr  = flag.String("raft", "", "dirección de escucha del transporte raft (obligatoria)")
 		httpAddr  = flag.String("http", "", "dirección de escucha HTTPS de este nodo (obligatoria)")
+		advertise = flag.String("advertise", "", "dirección HTTPS que los demás usan para llegar a este nodo (host:puerto). Por defecto, -http")
 		peersArg  = flag.String("peers", "", "miembros: id=raft@http separados por comas, incluido este nodo")
 		bootstrap = flag.Bool("bootstrap", false, "forma el cluster con los miembros de -peers; ignorado si ya existe estado")
 		heartbeat = flag.Duration("heartbeat", time.Second, "intervalo de heartbeat de raft")
@@ -143,6 +144,25 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// La dirección anunciada es la que los demás usan. Sin host (":8443") no sirve.
+	adv := *advertise
+	if adv == "" {
+		adv = *httpAddr
+	}
+	if host, _, err := net.SplitHostPort(adv); err != nil || host == "" {
+		log.Fatalf("dispatchd: la dirección anunciada %q necesita host:puerto; usa -advertise", adv)
+	}
+	// El nodo se da a conocer al cluster sin que nadie edite -peers en los demás.
+	// Reintenta hasta conseguirlo o hasta el apagado.
+	go func() {
+		if err := cluster.RegisterSelf(ctx, peerClient, httpPeers, raft.ServerID(*id), adv); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("dispatchd: %v", err)
+			}
+			return
+		}
+		log.Printf("dispatchd %s: dirección %s registrada en el cluster", *id, adv)
+	}()
 	go func() {
 		log.Printf("dispatchd %s: raft %s, https %s", *id, *raftAddr, *httpAddr)
 		if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {

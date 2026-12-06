@@ -13,9 +13,15 @@ const snapshotVersion = 1
 // snapshotDoc es la forma serializada del estado. Los mapas se exportan como
 // listas ordenadas por ID, así que la codificación es determinista.
 type snapshotDoc struct {
-	Version int           `json:"version"`
-	Jobs    []Job         `json:"jobs"`
-	Keys    []snapshotKey `json:"keys"`
+	Version int              `json:"version"`
+	Jobs    []Job            `json:"jobs"`
+	Keys    []snapshotKey    `json:"keys"`
+	Members []snapshotMember `json:"members,omitempty"`
+}
+
+type snapshotMember struct {
+	ID       string `json:"id"`
+	HTTPAddr string `json:"http_addr"`
 }
 
 type snapshotKey struct {
@@ -50,6 +56,14 @@ func (s *State) EncodeSnapshot() ([]byte, error) {
 	for _, k := range keys {
 		doc.Keys = append(doc.Keys, snapshotKey{Key: k, Entry: s.keys[k]})
 	}
+	memberIDs := make([]string, 0, len(s.members))
+	for id := range s.members {
+		memberIDs = append(memberIDs, id)
+	}
+	sort.Strings(memberIDs)
+	for _, id := range memberIDs {
+		doc.Members = append(doc.Members, snapshotMember{ID: id, HTTPAddr: s.members[id]})
+	}
 	return json.Marshal(doc)
 }
 
@@ -77,6 +91,14 @@ func DecodeSnapshot(b []byte) (*State, error) {
 			return nil, fmt.Errorf("snapshot: clave de idempotencia duplicada %q", k.Key)
 		}
 		s.keys[k.Key] = k.Entry
+	}
+	for _, m := range doc.Members {
+		if _, dup := s.members[m.ID]; dup {
+			return nil, fmt.Errorf("snapshot: miembro duplicado %q", m.ID)
+		}
+		if err := s.registerMember(RegisterMember{ID: m.ID, HTTPAddr: m.HTTPAddr}); err != nil {
+			return nil, fmt.Errorf("snapshot: %w", err)
+		}
 	}
 	if err := s.CheckInvariants(); err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)

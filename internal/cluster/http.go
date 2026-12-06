@@ -86,6 +86,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/blobs/{sha}", peerOnly(a.serveBlob))
 	mux.HandleFunc("GET /internal/keyring", peerOnly(a.serveKeyring))
 	mux.HandleFunc("GET /internal/status", peerOnly(a.status))
+	mux.HandleFunc("PUT /internal/nodes/{id}/http", peerOnly(a.registerNode))
 	mux.HandleFunc("GET /internal/members", adminOnly(a.listMembers))
 	mux.HandleFunc("POST /internal/members", adminOnly(a.addMember))
 	mux.HandleFunc("DELETE /internal/members/{id}", adminOnly(a.removeMember))
@@ -274,6 +275,8 @@ type StatusResponse struct {
 	Jobs   int               `json:"jobs"`
 	Digest string            `json:"digest"`
 	Raft   map[string]string `json:"raft"`
+	// HTTPAddrs son las direcciones HTTP registradas en el log, por ID de miembro.
+	HTTPAddrs map[string]string `json:"http_addrs"`
 }
 
 func (a *API) createRequest(w http.ResponseWriter, r *http.Request) {
@@ -359,16 +362,80 @@ func (a *API) createRequest(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// replicate envía el blob a los peers y espera a que una mayoría lo tenga. Este
-// nodo cuenta como una réplica, así que basta con la mitad de los peers.
+// voters devuelve la dirección HTTP de cada votante que se conoce y el número total
+// de votantes. La dirección sale del log (RegisterMember) y, si aún no está
+// registrada, de la semilla -peers. Un votante sin dirección cuenta para el quórum
+// aunque no se le pueda llamar.
+func (a *API) voters() (map[raft.ServerID]string, int) {
+	ms, err := a.node.Members()
+	if err != nil {
+		return a.opt.Peers, len(a.opt.Peers)
+	}
+	fromLog := a.node.Machine().HTTPAddrs()
+	addrs := make(map[raft.ServerID]string, len(ms))
+	for _, m := range ms {
+		if m.Suffrage != raft.Voter {
+			continue
+		}
+		if addr, ok := fromLog[string(m.ID)]; ok {
+			addrs[m.ID] = addr
+		} else if addr, ok := a.opt.Peers[m.ID]; ok {
+			addrs[m.ID] = addr
+		}
+	}
+	total := 0
+	for _, m := range ms {
+		if m.Suffrage == raft.Voter {
+			total++
+		}
+	}
+	return addrs, total
+}
+
+// addrOf devuelve la dirección HTTP de un miembro, primero desde el log y después
+// desde la semilla.
+func (a *API) addrOf(id raft.ServerID) (string, bool) {
+	if addr, ok := a.node.Machine().HTTPAddrs()[string(id)]; ok {
+		return addr, true
+	}
+	addr, ok := a.opt.Peers[id]
+	return addr, ok
+}
+
+// registerNode fija la dirección HTTP de un nodo. Solo puede registrarse el propio
+// nodo: el certificado debe tener como nombre común el ID de la ruta.
+func (a *API) registerNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	leaf := r.TLS.VerifiedChains[0][0]
+	if leaf.Subject.CommonName != id {
+		writeError(w, http.StatusForbidden, "el certificado no pertenece a ese nodo")
+		return
+	}
+	var req struct {
+		Address string `json:"address"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err != nil || req.Address == "" {
+		writeError(w, http.StatusBadRequest, "se espera {\"address\": \"host:puerto\"}")
+		return
+	}
+	if err := a.node.RegisterMember(id, req.Address, a.opt.Timeout); err != nil {
+		a.writeMembershipError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"id": id, "address": req.Address})
+}
+
+// replicate envía el blob a los votantes y espera a que una mayoría lo tenga. Este
+// nodo cuenta como una réplica, así que basta con la mitad de los votantes menos uno.
 func (a *API) replicate(ctx context.Context, sha string, blob []byte) error {
+	addrs, total := a.voters()
 	var peers []string
-	for id, addr := range a.opt.Peers {
+	for id, addr := range addrs {
 		if id != a.opt.Self {
 			peers = append(peers, addr)
 		}
 	}
-	need := len(a.opt.Peers)/2 + 1 - 1
+	need := total/2 + 1 - 1
 	if need <= 0 {
 		return nil
 	}
@@ -438,7 +505,7 @@ func (a *API) forward(w http.ResponseWriter, r *http.Request, method, path strin
 		return
 	}
 	leader := a.node.LeaderID()
-	addr, ok := a.opt.Peers[leader]
+	addr, ok := a.addrOf(leader)
 	if leader == "" || !ok {
 		writeError(w, http.StatusServiceUnavailable, "sin líder conocido")
 		return
@@ -588,12 +655,13 @@ func (a *API) status(w http.ResponseWriter, r *http.Request) {
 		role = "leader"
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		Self:   string(a.opt.Self),
-		Role:   role,
-		Leader: string(a.node.LeaderID()),
-		Jobs:   a.node.Machine().Len(),
-		Digest: hex.EncodeToString(sum[:]),
-		Raft:   a.node.Stats(),
+		Self:      string(a.opt.Self),
+		Role:      role,
+		Leader:    string(a.node.LeaderID()),
+		Jobs:      a.node.Machine().Len(),
+		Digest:    hex.EncodeToString(sum[:]),
+		Raft:      a.node.Stats(),
+		HTTPAddrs: a.node.Machine().HTTPAddrs(),
 	})
 }
 
@@ -639,7 +707,8 @@ func (a *API) serveBlob(w http.ResponseWriter, r *http.Request) {
 
 // fetchResult pide un resultado a los peers y lo guarda localmente si llega.
 func (a *API) fetchResult(ctx context.Context, sha string) ([]byte, error) {
-	data, err := FetchBlob(ctx, a.client, a.opt.Peers, a.opt.Self, sha)
+	addrs, _ := a.voters()
+	data, err := FetchBlob(ctx, a.client, addrs, a.opt.Self, sha)
 	if err != nil {
 		return nil, err
 	}

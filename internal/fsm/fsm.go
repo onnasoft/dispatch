@@ -39,15 +39,17 @@ type keyEntry struct {
 
 // State es la réplica de la FSM. Solo debe modificarse mediante Apply.
 type State struct {
-	jobs map[string]*Job
-	keys map[string]keyEntry
+	jobs    map[string]*Job
+	keys    map[string]keyEntry
+	members map[string]string // ID de miembro -> dirección HTTP
 }
 
 // NewState devuelve un estado vacío.
 func NewState() *State {
 	return &State{
-		jobs: make(map[string]*Job),
-		keys: make(map[string]keyEntry),
+		jobs:    make(map[string]*Job),
+		keys:    make(map[string]keyEntry),
+		members: make(map[string]string),
 	}
 }
 
@@ -89,6 +91,8 @@ func (s *State) Apply(cmd Command) (ApplyResult, error) {
 		return ApplyResult{JobID: c.JobID}, s.cancel(c)
 	case PurgeKeys:
 		return ApplyResult{}, s.purgeKeys(c)
+	case RegisterMember:
+		return ApplyResult{}, s.registerMember(c)
 	default:
 		return ApplyResult{}, fmt.Errorf("%w: tipo %T", ErrInvalidCommand, cmd)
 	}
