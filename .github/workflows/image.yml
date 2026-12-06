@@ -60,5 +60,8 @@ jobs:
           push: true
           build-args: |
             VERSION=${{ steps.version.outputs.tag }}
+          # Vincula el paquete con este repo para que el GITHUB_TOKEN pueda escribirlo.
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           tags: |
             ghcr.io/${{ github.repository }}:${{ steps.version.outputs.tag }}
