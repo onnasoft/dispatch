@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -131,4 +132,32 @@ func pemDecode(b []byte, typ string) ([]byte, *pem.Block) {
 		return nil, nil
 	}
 	return blk.Bytes, blk
+}
+
+// NormalizeSerial deja un serial de certificado en la forma canónica que usa el
+// cluster: hexadecimal en mayúsculas, sin ceros a la izquierda. Acepta la salida de
+// `openssl x509 -serial` (con "serial=" delante o con dos puntos entre bytes).
+func NormalizeSerial(s string) (string, error) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "serial=")
+	s = strings.ReplaceAll(s, ":", "")
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if s == "" {
+		return "", errors.New("pki: serial vacío")
+	}
+	for _, r := range s {
+		if !strings.ContainsRune("0123456789ABCDEF", r) {
+			return "", fmt.Errorf("pki: serial %q no es hexadecimal", s)
+		}
+	}
+	s = strings.TrimLeft(s, "0")
+	if s == "" {
+		s = "0"
+	}
+	return s, nil
+}
+
+// CertSerial devuelve el serial canónico de un certificado.
+func CertSerial(c *x509.Certificate) string {
+	s, _ := NormalizeSerial(c.SerialNumber.Text(16))
+	return s
 }

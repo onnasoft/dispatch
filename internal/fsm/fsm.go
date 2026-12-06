@@ -41,7 +41,8 @@ type keyEntry struct {
 type State struct {
 	jobs    map[string]*Job
 	keys    map[string]keyEntry
-	members map[string]string // ID de miembro -> dirección HTTP
+	members map[string]string   // ID de miembro -> dirección HTTP
+	revoked map[string]struct{} // seriales de administrador revocados
 }
 
 // NewState devuelve un estado vacío.
@@ -50,6 +51,7 @@ func NewState() *State {
 		jobs:    make(map[string]*Job),
 		keys:    make(map[string]keyEntry),
 		members: make(map[string]string),
+		revoked: make(map[string]struct{}),
 	}
 }
 
@@ -93,6 +95,8 @@ func (s *State) Apply(cmd Command) (ApplyResult, error) {
 		return ApplyResult{}, s.purgeKeys(c)
 	case RegisterMember:
 		return ApplyResult{}, s.registerMember(c)
+	case RevokeAdmin:
+		return ApplyResult{}, s.revokeAdmin(c)
 	default:
 		return ApplyResult{}, fmt.Errorf("%w: tipo %T", ErrInvalidCommand, cmd)
 	}

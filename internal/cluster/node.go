@@ -366,6 +366,12 @@ func (n *Node) RegisterMember(id, httpAddr string, timeout time.Duration) error 
 	return err
 }
 
+// RevokeAdmin propone la revocación de un serial de administrador.
+func (n *Node) RevokeAdmin(serial string, timeout time.Duration) error {
+	_, err := n.Propose(fsm.RevokeAdmin{Serial: serial}, timeout)
+	return err
+}
+
 // AppliedIndex devuelve el último índice del log aplicado al estado de este nodo.
 // No es el índice de raft: raft lo avanza al entregar el lote a la FSM.
 func (n *Node) AppliedIndex() uint64 { return n.machine.Applied() }
