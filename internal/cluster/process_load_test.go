@@ -118,7 +118,7 @@ func TestLoadProcesses(t *testing.T) {
 		for _, pid := range c.order {
 			b, _ := os.ReadFile(c.procs[pid].logPath)
 			for _, line := range strings.Split(string(b), "\n") {
-				if strings.Contains(line, "raft:") || strings.Contains(line, "réplica de blob") || strings.Contains(line, "DIAG") {
+				if strings.Contains(line, "raft:") || strings.Contains(line, "réplica de blob") {
 					t.Logf("raft %s: %s", pid, line)
 				}
 			}

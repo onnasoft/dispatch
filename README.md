@@ -811,7 +811,7 @@ El atraso **no se reproduce** ni con transporte en memoria ni con TCP real. Por 
 **Latencia inyectada:** `TestProcessesWorkUnderLatency` pasa el tráfico entre nodos por un proxy TCP de prueba que retrasa 30 ms por sentido. Con el heartbeat de producción (1 s, lease de 500 ms) el cluster confirma las 20 escrituras sin fallos, con mediana de POST de unos 186 ms. Con `-heartbeat 100ms` el lease del líder es de 50 ms y el líder da el paso atrás con ese retraso. Es el comportamiento esperado: el RTT debe quedar muy por debajo de `heartbeat/2`.
 
 **Pendiente:** particiones a nivel de procesos reales. El proxy de latencia solo retrasa, no corta. Una partición de verdad hace falta cortarla a nivel de red (namespaces o iptables, que requieren privilegios) o con un transporte de prueba con cortes por pareja. En este equipo no hay privilegios para lo primero, así que el punto queda abierto hasta ejecutarlo en un entorno que los tenga.
-- [~] Pruebas de carga frente a la sección 17. Medido en este equipo, con transporte raft en memoria y sin red entre nodos. Ver la sección 17. Además, con procesos reales en loopback (`TestLoadProcesses`, sección 17): los objetivos de `POST` se cumplen y los de consulta solo en parte. Hay un fallo no explicado en una de unas 55 ejecuciones. Pendiente: medir en un despliegue real de tres máquinas, y explicar ese fallo.
+- [~] Pruebas de carga frente a la sección 17. Medido en este equipo, con transporte raft en memoria y sin red entre nodos. Ver la sección 17. Además, con procesos reales en loopback (`TestLoadProcesses`, sección 17): los objetivos de `POST` se cumplen y los de consulta solo en parte. El fallo intermitente de réplicas (1 de cada 50 aprox.) está resuelto: cancelar réplicas al alcanzar el quórum cerraba conexiones ya entregadas. 0 fallos en 150 ejecuciones con procesos reales. Pendiente: medir en un despliegue real de tres máquinas.
 - [ ] Autenticación de clientes de la API: pendiente, por decisión del responsable del proyecto.
 - [x] Documentación OpenAPI de la API: `docs/openapi.yaml`. Escrita a partir de los handlers y tipos reales. La sección 9 del README se corrigió para coincidir con el código.
 
@@ -911,16 +911,18 @@ Prueba `TestLoadAPI` (`DISPATCH_LOAD=1`): cluster de tres nodos con la API HTTPS
 
 `TestLoadProcesses` (`DISPATCH_LOAD=1`) arranca tres procesos `dispatchd`, con transporte raft TCP entre procesos y HTTPS, cada uno con su puerto. 2000 trabajos, 16 clientes concurrentes. Cada `POST` va a un nodo al azar y cada consulta, a otro nodo distinto, sin cabecera de token. La red es loopback, así que mide el stack de red del equipo pero no la latencia de una red real.
 
-| Medida | Rango en cinco ejecuciones válidas | Objetivo (sección 17) |
+| Medida | Rango en tres ejecuciones tras el arreglo | Objetivo (sección 17) |
 |---|---|---|
-| Latencia de `POST` (`202`), p50 / p99 | 13,1 a 15,1 ms / 28 a 42 ms | p99 < 50 ms en red local |
-| Latencia de consulta en otro nodo, p50 / p99 | 1,5 a 1,9 ms / 8,9 a 12,8 ms | p99 < 10 ms |
-| Throughput de aceptación | 802 a 991 POST/s | No hay objetivo |
-| Consultas 404 justo tras el `202`, sin cabecera | 216 a 255 de 2000 | Ninguno con cabecera |
+| Latencia de `POST` (`202`), p50 / p99 | 12,1 a 13,0 ms / 26 a 27 ms | p99 < 50 ms en red local |
+| Latencia de consulta en otro nodo, p50 / p99 | 1,8 a 1,8 ms / 9,2 a 9,6 ms | p99 < 10 ms |
+| Throughput de aceptación | 995 a 1037 POST/s | No hay objetivo |
+| Consultas 404 justo tras el `202`, sin cabecera | 245 a 300 de 2000 | Ninguno con cabecera |
 
-El objetivo de consulta (p99 < 10 ms) se cumple en cuatro de las cinco ejecuciones; en la que no se cumple, p99 es 12,8 ms. Las cinco ejecuciones válidas son las que se midieron con la salida completa; no se ha medido la carga de fondo del equipo en cada una.
+El objetivo de consulta (p99 < 10 ms) se cumple en las tres ejecuciones. Estas cifras son posteriores al arreglo de réplicas; las medidas anteriores (con el fallo) daban POST p99 de 28 a 42 ms.
 
-**Fallo no explicado.** En unas 55 ejecuciones, una falló con un error de la prueba (`fallaron` peticiones) que no quedó registrado, porque la salida se filtró con un `grep` que lo excluía. No se ha reproducido en 55 ejecuciones posteriores. Hasta que se explique, estas cifras no sustituyen una medición limpia, y la prueba sigue abierta. El siguiente paso sería repetirla con la salida completa guardada.
+**Fallo intermitente de réplicas (resuelto).** Unas 1 de cada 50 ejecuciones fallaban con `503 no se replicó el payload a una mayoría`. La causa estaba en `replicate`, no en la red ni en los proxies: al alcanzarse el quórum, la función cancelaba las PUT de blob que seguían en vuelo. Con respuestas `204` sin cuerpo, el transporte de Go devuelve la conexión al pool antes de entregar la respuesta. Si la cancelación llega en ese instante, cierra una conexión que ya tiene otra petición, y esa petición falla con `context canceled` aunque su contexto esté vivo. Con keep-alive desactivado el fallo desaparecía, porque no hay conexión compartida que reutilizar.
+
+El arreglo: las réplicas ya no heredan la cancelación al alcanzar el quórum ni al irse el cliente; las acota solo `a.opt.Timeout`. Resultado: 0 fallos en 200 ejecuciones en memoria (`TestLoadAPI`) y 0 en 150 con procesos reales (`TestLoadProcesses`). Esta prueba es estadística: confirma el arreglo, no lo demuestra. La causa se verificó con instrumentación de la biblioteca estándar (overlay), que mostró el `cancelRequest` sobre la conexión ya entregada.
 
 ### Lo que no se espera
 

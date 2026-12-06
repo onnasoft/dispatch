@@ -71,7 +71,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("dispatchd: TLS del servidor: %v", err)
 	}
-	peerClient := &http.Client{Timeout: *timeout, Transport: &http.Transport{TLSClientConfig: peerTLS, DisableKeepAlives: os.Getenv("DISPATCH_DIAG_NOKA") == "1"}} // DIAG temporal
+	peerClient := &http.Client{Timeout: *timeout, Transport: &http.Transport{TLSClientConfig: peerTLS}}
 
 	httpPeers, servers, err := parsePeers(*peersArg)
 	if err != nil {

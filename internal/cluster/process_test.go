@@ -87,10 +87,6 @@ func (c *cluster3) bindNode(p *proceso) {
 	p.httpProxy = newLatencyProxy(c.t, p.httpAddr)
 	p.advRaft = p.raftProxy.Addr()
 	p.advHTTP = p.httpProxy.Addr()
-	if os.Getenv("DISPATCH_NOPROXY") == "1" { // DIAG temporal
-		p.advRaft = p.raftAddr
-		p.advHTTP = p.httpAddr
-	}
 }
 
 // latency fija el retraso en todos los canales de los nodos.
