@@ -78,8 +78,8 @@ func addNode(t *testing.T, c *cluster3, id string) *proceso {
 	}
 	p := &proceso{
 		id:       id,
-		raftAddr: freeAddr(t),
-		httpAddr: freeAddr(t),
+		raftAddr: freeAddr(c.t),
+		httpAddr: freeAddr(c.t),
 		dir:      filepath.Join(c.root, "join", id),
 	}
 	p.peers = c.peers + fmt.Sprintf(",%s=%s@%s", id, p.raftAddr, p.httpAddr)
