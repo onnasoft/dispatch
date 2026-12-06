@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/onnasoft/dispatch/internal/pki"
@@ -28,6 +29,7 @@ type proceso struct {
 
 type cluster3 struct {
 	t      *testing.T
+	root   string
 	bin    string
 	peers  string
 	key    string               // keyring de cifrado compartido por los tres nodos
@@ -47,6 +49,77 @@ func buildDispatchd(t *testing.T) string {
 		t.Fatalf("compilar dispatchd: %v\n%s", err, out)
 	}
 	return bin
+}
+
+// allocate reserva puertos nuevos para los tres nodos y fija el mapa de peers.
+// Los datos de cada nodo van en dataRoot.
+//
+// freeAddr no reserva el puerto: cierra el listener y otro proceso puede tomarlo
+// antes de que dispatchd lo abra. startAll detecta ese caso y vuelve a llamar aquí.
+func (c *cluster3) allocate(dataRoot string) {
+	var peers []string
+	for _, id := range c.order {
+		p := c.procs[id]
+		p.raftAddr = freeAddr(c.t)
+		p.httpAddr = freeAddr(c.t)
+		p.dir = filepath.Join(dataRoot, id)
+		peers = append(peers, fmt.Sprintf("%s=%s@%s", id, p.raftAddr, p.httpAddr))
+	}
+	c.peers = strings.Join(peers, ",")
+}
+
+// startAll arranca los tres nodos. Si alguno no consigue enlazar sus puertos
+// (otro proceso se los quedó entre la reserva y el arranque), para todos, reserva
+// puertos nuevos con datos limpios y vuelve a intentarlo.
+func (c *cluster3) startAll() {
+	c.t.Helper()
+	const attempts = 5
+	for attempt := 1; attempt <= attempts; attempt++ {
+		for _, id := range c.order {
+			c.start(id)
+		}
+		if !c.bindFailed(10 * time.Second) {
+			return
+		}
+		c.t.Logf("puertos ocupados en el intento %d: se reservan otros", attempt)
+		for _, id := range c.order {
+			c.kill(id)
+		}
+		c.allocate(filepath.Join(c.root, fmt.Sprintf("try-%d", attempt)))
+	}
+	c.t.Fatal("no se consiguieron puertos libres para el cluster tras varios intentos")
+}
+
+// bindFailed espera a que los nodos respondan o a que alguno falle al enlazar.
+// Revisa los logs de todos los nodos antes de sondear, y el sondeo tiene un
+// timeout corto: un nodo lento no puede ocultar el fallo de otro.
+// Devuelve true si alguno falló al enlazar.
+func (c *cluster3) bindFailed(plazo time.Duration) bool {
+	deadline := time.Now().Add(plazo)
+	for time.Now().Before(deadline) {
+		for _, id := range c.order {
+			b, _ := os.ReadFile(c.procs[id].logPath)
+			if strings.Contains(string(b), "address already in use") {
+				return true
+			}
+		}
+		ready := 0
+		for _, id := range c.order {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+c.procs[id].httpAddr+"/internal/status", nil)
+			resp, err := c.client.Do(req)
+			if err == nil {
+				resp.Body.Close()
+				ready++
+			}
+			cancel()
+		}
+		if ready == len(c.order) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
 }
 
 // freeAddr reserva un puerto libre en localhost.
@@ -102,7 +175,7 @@ func newCluster3(t *testing.T) *cluster3 {
 		t.Fatal(err)
 	}
 	c.client = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{TLSClientConfig: clientTLS}}
-	var peers []string
+	c.root = root
 	for i := 1; i <= 3; i++ {
 		id := fmt.Sprintf("p%d", i)
 		nodeCert, err := ca.Issue(id, []net.IP{net.ParseIP("127.0.0.1")}, nil)
@@ -114,17 +187,10 @@ func newCluster3(t *testing.T) *cluster3 {
 		if err := os.WriteFile(c.keyPath(id), keyBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		p := &proceso{
-			id:       id,
-			raftAddr: freeAddr(t),
-			httpAddr: freeAddr(t),
-			dir:      filepath.Join(root, id),
-		}
-		c.procs[id] = p
 		c.order = append(c.order, id)
-		peers = append(peers, fmt.Sprintf("%s=%s@%s", id, p.raftAddr, p.httpAddr))
+		c.procs[id] = &proceso{id: id}
 	}
-	c.peers = strings.Join(peers, ",")
+	c.allocate(filepath.Join(root, "try-0"))
 	t.Cleanup(func() {
 		for _, id := range c.order {
 			c.kill(id)
@@ -302,9 +368,7 @@ func TestProcessesFormClusterForwardAndSurviveCrashes(t *testing.T) {
 		t.Skip("prueba de procesos: omitida con -short")
 	}
 	c := newCluster3(t)
-	for _, id := range c.order {
-		c.start(id)
-	}
+	c.startAll()
 	lid := c.waitLeader(20 * time.Second)
 
 	// Escrituras repartidas entre los tres nodos: los followers reenvían.
@@ -430,9 +494,7 @@ func TestProcessRecoversLostKeyFromPeer(t *testing.T) {
 		t.Skip("prueba de procesos: omitida con -short")
 	}
 	c := newCluster3(t)
-	for _, id := range c.order {
-		c.start(id)
-	}
+	c.startAll()
 	c.waitLeader(20 * time.Second)
 
 	before, err := storage.LoadKeyring(c.keyPath("p3"))
@@ -486,4 +548,20 @@ func TestProcessWithoutKeyAndWithoutPeersFails(t *testing.T) {
 		t.Fatalf("el error no explica la falta de clave:\n%s", tailLines(string(b), 20))
 	}
 	p.cmd = nil
+}
+
+// TestStartAllRetriesOnPortCollision: si otro proceso ocupa un puerto entre la
+// reserva y el arranque, el cluster reserva puertos nuevos y forma líder igual.
+func TestStartAllRetriesOnPortCollision(t *testing.T) {
+	if testing.Short() {
+		t.Skip("prueba de procesos: omitida con -short")
+	}
+	c := newCluster3(t)
+	taken, err := net.Listen("tcp", c.procs["p2"].httpAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.startAll()
+	taken.Close()
+	c.waitLeader(20 * time.Second)
 }
