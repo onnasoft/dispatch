@@ -17,6 +17,12 @@ REPO="${DISPATCH_REPO:-onnasoft/dispatch}"
 VERSION=""
 LOCAL=""
 ROOT=""
+INIT=""
+BUNDLE=""
+ADVERTISE=""
+PEERS=""
+BOOTSTRAP=0
+FORCE=0
 
 usage() {
   sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
@@ -28,6 +34,12 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION="$2"; shift 2 ;;
     --local)   LOCAL="$2"; shift 2 ;;
     --repo)    REPO="$2"; shift 2 ;;
+    --init)      INIT="$2"; shift 2 ;;
+    --bundle)    BUNDLE="$2"; shift 2 ;;
+    --advertise) ADVERTISE="$2"; shift 2 ;;
+    --peers)     PEERS="$2"; shift 2 ;;
+    --bootstrap) BOOTSTRAP=1; shift ;;
+    --force)     FORCE=1; shift ;;
     --root)    ROOT="$2"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "opción desconocida: $1" >&2; usage ;;
@@ -120,10 +132,58 @@ if [[ -z "$ROOT" ]] && command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload
 fi
 
+# 7. Inicialización de un nodo (opcional): copia sus archivos, escribe su configuración
+#    y lo habilita. Los archivos vienen de la CA; aquí solo se colocan con sus permisos.
+init_node() {
+  local nodo="$1"
+  local dir="$ROOT/etc/dispatch/$nodo"
+  local env="$ROOT/etc/dispatch/$nodo.env"
+  local f
+  for f in cert.pem cert.key ca.pem keyring.json; do
+    [[ -f "$BUNDLE/$f" ]] || die "falta $BUNDLE/$f (el paquete del nodo lo entrega la CA)"
+  done
+  [[ -n "$ADVERTISE" ]] || die "--init necesita --advertise HOST:8443 (la dirección que usan los demás)"
+  [[ -n "$PEERS" ]] || die "--init necesita --peers con todos los miembros"
+  [[ "$PEERS" == *"$nodo="* ]] || die "--peers no incluye al nodo $nodo"
+  if [[ -e "$env" && "$FORCE" -ne 1 ]]; then
+    die "$env ya existe; el nodo ya está inicializado (usa --force para sobrescribir la configuración)"
+  fi
+
+  # Propietarios solo en una instalación real; en --root no existe el usuario dispatch.
+  local own_root="" own_svc=""
+  if [[ -z "$ROOT" ]]; then own_root="-o root -g dispatch"; own_svc="-o dispatch -g dispatch"; fi
+  install -d -m 0750 $own_root "$dir"
+  install -m 0640 $own_root "$BUNDLE/cert.pem" "$dir/cert.pem"
+  install -m 0640 $own_root "$BUNDLE/ca.pem" "$dir/ca.pem"
+  install -m 0600 $own_svc "$BUNDLE/cert.key" "$dir/cert.key"
+  install -m 0600 $own_svc "$BUNDLE/keyring.json" "$dir/keyring.json"
+
+  local args="-id $nodo -data /var/lib/dispatch/$nodo -raft 0.0.0.0:7000 -http 0.0.0.0:8443"
+  args+=" -advertise $ADVERTISE -peers $PEERS"
+  args+=" -key-file /etc/dispatch/$nodo/keyring.json -cert /etc/dispatch/$nodo/cert.pem"
+  args+=" -cert-key /etc/dispatch/$nodo/cert.key -ca /etc/dispatch/$nodo/ca.pem"
+  [[ "$BOOTSTRAP" -eq 1 ]] && args+=" -bootstrap"
+  (umask 027; printf 'DISPATCHD_ARGS=%s\n' "$args" > "$env")
+  if [[ -z "$ROOT" ]]; then chown root:dispatch "$env"; chmod 0640 "$env"; fi
+
+  if [[ -z "$ROOT" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl enable --now "dispatchd@$nodo"
+    echo "nodo $nodo habilitado y arrancado: systemctl status dispatchd@$nodo"
+  else
+    echo "nodo $nodo preparado en $dir (sin systemd: no se arrancó)"
+  fi
+}
+
+if [[ -n "$INIT" ]]; then
+  [[ "$INIT" =~ ^[a-zA-Z0-9_-]+$ ]] || die "nombre de nodo no válido: $INIT"
+  [[ -n "$BUNDLE" ]] || die "--init necesita --bundle DIR con cert.pem, cert.key, ca.pem y keyring.json"
+  init_node "$INIT"
+fi
+
 echo "Dispatch $VERSION instalado en $BIN."
 cat <<MSG
 
-Siguientes pasos (una vez por nodo):
+Siguientes pasos (una vez por nodo, o usa --init NODO --bundle DIR --advertise HOST:8443 --peers ...):
   1. Crear /etc/dispatch/<nodo>/ (root:dispatch, 0750) y copiar ahí:
        cert.pem, ca.pem            root:dispatch, 0640
        cert.key, keyring.json      dispatch:dispatch, 0600  (dispatchd rechaza el keyring si no es 0600)
