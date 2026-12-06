@@ -811,7 +811,7 @@ El atraso **no se reproduce** ni con transporte en memoria ni con TCP real. Por 
 **Latencia inyectada:** `TestProcessesWorkUnderLatency` pasa el tráfico entre nodos por un proxy TCP de prueba que retrasa 30 ms por sentido. Con el heartbeat de producción (1 s, lease de 500 ms) el cluster confirma las 20 escrituras sin fallos, con mediana de POST de unos 186 ms. Con `-heartbeat 100ms` el lease del líder es de 50 ms y el líder da el paso atrás con ese retraso. Es el comportamiento esperado: el RTT debe quedar muy por debajo de `heartbeat/2`.
 
 **Pendiente:** particiones a nivel de procesos reales. El proxy de latencia solo retrasa, no corta. Una partición de verdad hace falta cortarla a nivel de red (namespaces o iptables, que requieren privilegios) o con un transporte de prueba con cortes por pareja. En este equipo no hay privilegios para lo primero, así que el punto queda abierto hasta ejecutarlo en un entorno que los tenga.
-- [~] Pruebas de carga frente a la sección 17. Medido en este equipo, con transporte raft en memoria y sin red entre nodos. Ver la sección 17. Pendiente: medir en un despliegue real de tres máquinas.
+- [~] Pruebas de carga frente a la sección 17. Medido en este equipo, con transporte raft en memoria y sin red entre nodos. Ver la sección 17. Además, con procesos reales en loopback (`TestLoadProcesses`, sección 17): los objetivos de `POST` se cumplen y los de consulta solo en parte. Hay un fallo no explicado en una de unas 55 ejecuciones. Pendiente: medir en un despliegue real de tres máquinas, y explicar ese fallo.
 - [ ] Autenticación de clientes de la API: pendiente, por decisión del responsable del proyecto.
 - [x] Documentación OpenAPI de la API: `docs/openapi.yaml`. Escrita a partir de los handlers y tipos reales. La sección 9 del README se corrigió para coincidir con el código.
 
@@ -906,6 +906,21 @@ Prueba `TestLoadAPI` (`DISPATCH_LOAD=1`): cluster de tres nodos con la API HTTPS
 - Miden el coste de la API, el cifrado HTTPS, la replicación del log y el reenvío entre nodos, en un solo equipo. No miden la red. Con red real, la latencia de quórum sube con el RTT entre nodos. Esa parte queda sin medir.
 - **Lectura de la membresía en cada réplica.** Desde que los votantes se leen de Raft en cada `POST`, se comprobó con una comparación A/B en la misma carga (tres ejecuciones cada una): leer las semillas o leer Raft dan la misma mediana, 8,3 a 8,6 ms. El coste de leer la configuración no es medible aquí. El equipo tenía carga de fondo (promedio 7,7), así que estas cifras no son comparables con las de antes.
 - **Lecturas desactualizadas.** Las consultas se sirven desde el nodo que recibe la petición, y un follower puede no haber aplicado aún la entrada recién confirmada. Un cliente que hace `POST` y después `GET` sobre otro nodo puede recibir 404 durante unos milisegundos. El cliente evita esto con `X-Dispatch-Min-Index`. Sin esa cabecera, el nodo espera solo si va atrasado (ver "Consultar estado"). Sin cabecera, la espera por hueco redujo los 404 de 548 a 223 por cada 2000 consultas. Los 223 restantes son la ventana del heartbeat, que solo cubre la cabecera. Con la cabecera, 0 en dos ejecuciones de `TestLoadAPI` con `DISPATCH_LOAD_TOKEN=1`. Las cifras son de un solo equipo y transporte en memoria.
+
+### Medición con procesos reales (este equipo)
+
+`TestLoadProcesses` (`DISPATCH_LOAD=1`) arranca tres procesos `dispatchd`, con transporte raft TCP entre procesos y HTTPS, cada uno con su puerto. 2000 trabajos, 16 clientes concurrentes. Cada `POST` va a un nodo al azar y cada consulta, a otro nodo distinto, sin cabecera de token. La red es loopback, así que mide el stack de red del equipo pero no la latencia de una red real.
+
+| Medida | Rango en cinco ejecuciones válidas | Objetivo (sección 17) |
+|---|---|---|
+| Latencia de `POST` (`202`), p50 / p99 | 13,1 a 15,1 ms / 28 a 42 ms | p99 < 50 ms en red local |
+| Latencia de consulta en otro nodo, p50 / p99 | 1,5 a 1,9 ms / 8,9 a 12,8 ms | p99 < 10 ms |
+| Throughput de aceptación | 802 a 991 POST/s | No hay objetivo |
+| Consultas 404 justo tras el `202`, sin cabecera | 216 a 255 de 2000 | Ninguno con cabecera |
+
+El objetivo de consulta (p99 < 10 ms) se cumple en cuatro de las cinco ejecuciones; en la que no se cumple, p99 es 12,8 ms. Las cinco ejecuciones válidas son las que se midieron con la salida completa; no se ha medido la carga de fondo del equipo en cada una.
+
+**Fallo no explicado.** En unas 55 ejecuciones, una falló con un error de la prueba (`fallaron` peticiones) que no quedó registrado, porque la salida se filtró con un `grep` que lo excluía. No se ha reproducido en 55 ejecuciones posteriores. Hasta que se explique, estas cifras no sustituyen una medición limpia, y la prueba sigue abierta. El siguiente paso sería repetirla con la salida completa guardada.
 
 ### Lo que no se espera
 
